@@ -606,7 +606,9 @@ charged); without it the invoice's own rate is used.`,
 With given_number, each payment is fetched in full, so mode_of_payment, information, voucher,
 voucher_year and the amount in the invoice currency are filled in. Without given_number, Fortnox's
 list endpoint does not return those fields: mode_of_payment, information, voucher and voucher_year
-are null, and amount is null for foreign-currency payments - give given_number to see them.`,
+are null, and amount is null for foreign-currency payments - give given_number to see them.
+If a payment's details cannot be fetched, it keeps the list fields (those fields null) and carries
+detail_error with the reason, so a null there does not mean "none".`,
     inputSchema: z.object({ given_number: z.string().min(1).optional() }).strict(),
     annotations: READ
   }, async ({ given_number }) => {
