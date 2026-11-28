@@ -342,16 +342,33 @@ export function checkPayment(
   return null;
 }
 
+interface FinancialYearApi { FromDate?: string; ToDate?: string; AccountingMethod?: string }
+
 /**
- * Whether the financial year holding `date` uses the accrual method. Unknown (no date, no year,
- * or the lookup failed) counts as not accrual, so the payment is left for Fortnox to judge.
+ * The accounting method of the financial year that contains `date` (YYYY-MM-DD), or undefined
+ * when no year contains it. The year is picked by its own FromDate/ToDate, so the result doesn't
+ * depend on Fortnox applying the date filter or on the order of the years it returns.
+ */
+export function accountingMethodFor(years: FinancialYearApi[] | undefined, date: string): string | undefined {
+  const day = date.slice(0, 10);
+  const year = (years ?? []).find((y) =>
+    !!y.FromDate && !!y.ToDate && y.FromDate.slice(0, 10) <= day && day <= y.ToDate.slice(0, 10));
+  return year?.AccountingMethod;
+}
+
+/**
+ * Whether the financial year holding `date` uses the accrual method. Unknown (no date, no year
+ * containing it, or the lookup failed) counts as not accrual, so the payment is left for Fortnox
+ * to judge.
  */
 async function usesAccrualMethod(date: string | undefined): Promise<boolean> {
   if (!date) return false;
   try {
-    const res = await fortnoxRequest<{ FinancialYears?: Array<{ AccountingMethod?: string }> }>(
+    // The date filter narrows the answer when Fortnox applies it; accountingMethodFor checks the
+    // year's own dates either way.
+    const res = await fortnoxRequest<{ FinancialYears?: FinancialYearApi[] }>(
       "/3/financialyears", "GET", undefined, { date });
-    return (res.FinancialYears?.[0]?.AccountingMethod || "").toUpperCase() === "ACCRUAL";
+    return (accountingMethodFor(res.FinancialYears, date) || "").toUpperCase() === "ACCRUAL";
   } catch { return false; }
 }
 

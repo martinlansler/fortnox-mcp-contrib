@@ -1,6 +1,6 @@
 import { describe, it, expect } from "vitest";
 import {
-  buildSupplierInvoiceBody, summarizeInvoice, matchDuplicates, checkPayment, prepareRows, paymentAmounts, checkRowsCurrency
+  buildSupplierInvoiceBody, summarizeInvoice, matchDuplicates, checkPayment, prepareRows, paymentAmounts, checkRowsCurrency, accountingMethodFor
 } from "./payables.js";
 
 describe("buildSupplierInvoiceBody", () => {
@@ -260,5 +260,27 @@ describe("paymentAmounts", () => {
   });
   it("refuses a foreign invoice without a rate or amount_sek", () => {
     expect(() => paymentAmounts({ Currency: "EUR" }, 100)).toThrow(/amount_sek/);
+  });
+});
+
+describe("accountingMethodFor", () => {
+  const years = [
+    { FromDate: "2025-01-01", ToDate: "2025-12-31", AccountingMethod: "CASH" },
+    { FromDate: "2026-01-01", ToDate: "2026-12-31", AccountingMethod: "ACCRUAL" }
+  ];
+  it("picks the year that contains the date, including its first and last day", () => {
+    expect(accountingMethodFor(years, "2026-03-01")).toBe("ACCRUAL");
+    expect(accountingMethodFor(years, "2026-01-01")).toBe("ACCRUAL");
+    expect(accountingMethodFor(years, "2025-12-31")).toBe("CASH");
+    expect(accountingMethodFor([...years].reverse(), "2025-06-30")).toBe("CASH");
+  });
+  it("returns undefined when no year contains the date or a year lacks its dates", () => {
+    expect(accountingMethodFor(years, "2027-01-01")).toBeUndefined();
+    expect(accountingMethodFor([{ AccountingMethod: "ACCRUAL" }], "2026-03-01")).toBeUndefined();
+    expect(accountingMethodFor(undefined, "2026-03-01")).toBeUndefined();
+  });
+  it("ignores a time part on the dates", () => {
+    expect(accountingMethodFor([{ FromDate: "2026-01-01T00:00:00", ToDate: "2026-12-31T00:00:00", AccountingMethod: "ACCRUAL" }],
+      "2026-12-31T15:30:00")).toBe("ACCRUAL");
   });
 });
