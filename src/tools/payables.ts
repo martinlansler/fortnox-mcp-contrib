@@ -431,7 +431,7 @@ const enc = encodeURIComponent;
 
 /**
  * Each payment summarised from GET /3/supplierinvoicepayments/{Number}, which (unlike the list
- * endpoint) returns ModeOfPayment, the voucher and AmountCurrency. Fetched one at a time through
+ * endpoint) returns ModeOfPayment, Information, the voucher and AmountCurrency. Fetched one at a time through
  * the rate-limited fortnoxRequest. A payment whose details cannot be fetched keeps its list
  * fields and says why in detail_error.
  */
@@ -603,10 +603,10 @@ charged); without it the invoice's own rate is used.`,
   server.registerTool("fortnox_list_supplier_invoice_payments", {
     title: "List Supplier Invoice Payments",
     description: `List supplier invoice payments, optionally for one invoice (given_number).
-With given_number, each payment is fetched in full, so mode_of_payment, voucher, voucher_year and
-the amount in the invoice currency are filled in. Without given_number, Fortnox's list endpoint
-does not return those fields: mode_of_payment, voucher and voucher_year are null, and amount is
-null for foreign-currency payments - give given_number to see them.`,
+With given_number, each payment is fetched in full, so mode_of_payment, information, voucher,
+voucher_year and the amount in the invoice currency are filled in. Without given_number, Fortnox's
+list endpoint does not return those fields: mode_of_payment, information, voucher and voucher_year
+are null, and amount is null for foreign-currency payments - give given_number to see them.`,
     inputSchema: z.object({ given_number: z.string().min(1).optional() }).strict(),
     annotations: READ
   }, async ({ given_number }) => {
@@ -618,7 +618,7 @@ null for foreign-currency payments - give given_number to see them.`,
         (r) => r.SupplierInvoicePayments || [], (r) => r.MetaInformation?.["@TotalResources"] || 0);
       // Filter here too, in case Fortnox ignores the invoicenumber parameter.
       const payments = all.items.filter((x) => !given_number || String(x.InvoiceNumber) === given_number);
-      // The list items lack ModeOfPayment, the voucher and AmountCurrency; for one invoice
+      // The list items lack ModeOfPayment, Information, the voucher and AmountCurrency; for one invoice
       // (a handful of payments) fetch each payment in full.
       const summaries = given_number ? await paymentDetails(payments) : payments.map(summarizePayment);
       return json({
