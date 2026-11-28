@@ -63,7 +63,8 @@ describe("fortnox_list_supplier_invoice_payments", () => {
     pages.mockResolvedValue({
       items: [listItem(5, "7", { Currency: "EUR", Amount: 1100 })], total: 1, truncated: false
     } as never);
-    request.mockResolvedValue(detail(5, { Currency: "EUR", Amount: 1100, AmountCurrency: 100 }) as never);
+    // The detail wins over the list item where both carry a field (here Amount and Information).
+    request.mockResolvedValue(detail(5, { Currency: "EUR", Amount: 1150, AmountCurrency: 100, Information: "paid" }) as never);
 
     const out = await call({ given_number: "7" });
 
@@ -72,10 +73,10 @@ describe("fortnox_list_supplier_invoice_payments", () => {
       given_number: "7",
       amount: 100,
       currency: "EUR",
-      amount_sek: 1100,
+      amount_sek: 1150,
       payment_date: "2026-03-15",
       mode_of_payment: "BG",
-      information: null,
+      information: "paid",
       booked: true,
       voucher: "E45",
       voucher_year: 3
@@ -97,6 +98,18 @@ describe("fortnox_list_supplier_invoice_payments", () => {
       payment_number: 2, amount_sek: 1000, booked: true, mode_of_payment: null, voucher: null,
       detail_error: "Fortnox API error 500"
     });
+  });
+
+  it("reports a detail response without a payment as an error, keeping the list fields", async () => {
+    pages.mockResolvedValue({ items: [listItem(1)], total: 1, truncated: false } as never);
+    request.mockResolvedValue({} as never);
+
+    const out = await call({ given_number: "7" });
+
+    expect(out.payments).toEqual([expect.objectContaining({
+      payment_number: 1, amount_sek: 1000, mode_of_payment: null, voucher: null,
+      detail_error: "Fortnox returned no SupplierInvoicePayment"
+    })]);
   });
 
   it("reports truncation from the list", async () => {
