@@ -13,12 +13,14 @@ const pages = vi.mocked(fetchAllPages);
 
 type Handler = (args: Record<string, unknown>) => Promise<{ content: Array<{ text: string }>; isError?: boolean }>;
 
-function listTool(): Handler {
+function tool(name: string): Handler {
   const tools = new Map<string, Handler>();
-  const server = { registerTool: (name: string, _def: unknown, handler: Handler) => tools.set(name, handler) };
+  const server = { registerTool: (n: string, _def: unknown, handler: Handler) => tools.set(n, handler) };
   registerPayablesTools(server as never);
-  return tools.get("fortnox_list_supplier_invoice_payments")!;
+  return tools.get(name)!;
 }
+
+const listTool = () => tool("fortnox_list_supplier_invoice_payments");
 
 async function call(args: Record<string, unknown>) {
   const res = await listTool()(args);
@@ -131,5 +133,62 @@ describe("fortnox_list_supplier_invoice_payments", () => {
     expect(out.payments).toHaveLength(2);
     expect(out.payments[0]).toMatchObject({ payment_number: 1, amount: 1000, mode_of_payment: null, voucher: null });
     expect(out.payments[0].detail_error).toBeUndefined();
+  });
+});
+
+describe("fortnox_create_supplier_invoice_payment on an unbooked invoice", () => {
+  const args = { given_number: "7", amount: 100, payment_date: "2026-03-15", mode_of_payment: "BG" };
+  const invoice = (extra: Record<string, unknown> = {}) =>
+    ({ SupplierInvoice: { Balance: 100, Booked: false, Currency: "SEK", InvoiceDate: "2026-03-01", ...extra } });
+  const posts = () => request.mock.calls.filter((c) => c[1] === "POST");
+
+  const mockFortnox = (method: string | Error) => request.mockImplementation(async (endpoint: string, verb?: string) => {
+    if (endpoint === "/3/supplierinvoices/7") return invoice() as never;
+    if (endpoint === "/3/financialyears") {
+      if (method instanceof Error) throw method;
+      return { FinancialYears: [{ Id: 3, AccountingMethod: method }] } as never;
+    }
+    if (endpoint === "/3/supplierinvoicepayments" && verb === "POST") {
+      return { SupplierInvoicePayment: { Number: 9, InvoiceNumber: "7", Amount: 100, Booked: false } } as never;
+    }
+    throw new Error(`unexpected ${verb ?? "GET"} ${endpoint}`);
+  });
+
+  it("refuses under the accrual method and registers nothing", async () => {
+    mockFortnox("ACCRUAL");
+    const res = await tool("fortnox_create_supplier_invoice_payment")(args);
+    expect(res.isError).toBe(true);
+    expect(res.content[0].text).toMatch(/isn't booked yet/);
+    expect(res.content[0].text).toMatch(/Nothing was registered/);
+    expect(request.mock.calls.find((c) => c[0] === "/3/financialyears")?.[3]).toEqual({ date: "2026-03-01" });
+    expect(posts()).toEqual([]);
+  });
+
+  it("refuses under the accrual method even with allow_overpayment", async () => {
+    mockFortnox("ACCRUAL");
+    const res = await tool("fortnox_create_supplier_invoice_payment")({ ...args, allow_overpayment: true });
+    expect(res.content[0].text).toMatch(/isn't booked yet/);
+    expect(posts()).toEqual([]);
+  });
+
+  it("registers the payment under the cash method", async () => {
+    mockFortnox("CASH");
+    const res = await tool("fortnox_create_supplier_invoice_payment")(args);
+    expect(res.isError).toBeFalsy();
+    expect(posts()).toHaveLength(1);
+  });
+
+  it("leaves it to Fortnox when the accounting method can't be read", async () => {
+    mockFortnox(new Error("Fortnox API error 500"));
+    await tool("fortnox_create_supplier_invoice_payment")(args);
+    expect(posts()).toHaveLength(1);
+  });
+
+  it("skips the accounting-method lookup for a booked invoice", async () => {
+    mockFortnox("ACCRUAL");
+    request.mockImplementationOnce(async () => invoice({ Booked: true }) as never);
+    await tool("fortnox_create_supplier_invoice_payment")(args);
+    expect(request.mock.calls.map((c) => c[0])).not.toContain("/3/financialyears");
+    expect(posts()).toHaveLength(1);
   });
 });

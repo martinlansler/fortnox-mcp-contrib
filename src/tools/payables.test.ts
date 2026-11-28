@@ -133,6 +133,10 @@ describe("checkPayment", () => {
     expect(checkPayment({ Balance: 100, Cancelled: true, Booked: false }, 50)).toMatch(/cancelled/);
     expect(checkPayment({ Balance: -200, Booked: false }, 50)).toMatch(/credit note/);
   });
+  it("lets an unbooked invoice through when the company is not on the accrual method", () => {
+    expect(checkPayment({ Balance: 100, Booked: false }, 50, false, false)).toBeNull();
+    expect(checkPayment({ Balance: 100, Booked: false }, 125, false, false)).toMatch(/exceeds/);
+  });
   it("checks the booking state before the balance", () => {
     expect(checkPayment({ Balance: 0, Booked: false }, 50)).toMatch(/isn't booked yet/);
     expect(checkPayment({ Balance: 100, Booked: false }, 125)).toMatch(/isn't booked yet/);
