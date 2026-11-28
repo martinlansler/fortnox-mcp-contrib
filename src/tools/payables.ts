@@ -89,7 +89,7 @@ const CreatePaymentSchema = z.object({
     .describe("Fortnox mode of payment code; it decides the credit account (see fortnox_list_modes_of_payment)"),
   information: z.string().max(100).optional().describe("Payment information text"),
   allow_overpayment: z.boolean().optional()
-    .describe("Register even if amount exceeds the invoice's remaining balance (or the invoice is already paid). Cancelled invoices and credit notes are always refused.")
+    .describe("Register even if amount exceeds the invoice's remaining balance (or the invoice is already paid). Cancelled, unbooked and credit-note invoices are always refused.")
 }).strict();
 
 const PaymentNumberSchema = z.object({
@@ -321,6 +321,12 @@ export function checkPayment(
   if (yes(inv.Cancelled)) return "The invoice is cancelled.";
   const balance = Number(inv.Balance ?? 0);
   if (balance < -0.005) return "This is a credit note (negative balance); registering its refund is not supported by this tool.";
+  // Fortnox refuses payments on unbooked invoices ("Fakturan är inte bokförd"). Only an explicit
+  // false counts: a response without the field is left for Fortnox to judge.
+  if (inv.Booked === false || inv.Booked === "false") {
+    return "The invoice isn't booked yet. Book it first (fortnox_bookkeep_supplier_invoice); " +
+      "Fortnox doesn't accept payments on unbooked invoices.";
+  }
   if (allowOverpayment) return null;
   if (balance <= 0.005) return "The invoice is already fully paid (balance 0) - is this a duplicate payment?";
   if (amount > balance + 0.005) {
@@ -548,8 +554,9 @@ IRREVERSIBLE: a booked invoice can no longer be edited or cancelled via the API;
 
   server.registerTool("fortnox_create_supplier_invoice_payment", {
     title: "Register Supplier Invoice Payment (unbooked)",
-    description: `Register a payment against a supplier invoice. Created UNBOOKED; book it with
-fortnox_bookkeep_supplier_invoice_payment, or remove it with fortnox_delete_supplier_invoice_payment.
+    description: `Register a payment against a BOOKED supplier invoice. Fortnox refuses
+payments on unbooked invoices, so book the invoice first with fortnox_bookkeep_supplier_invoice.
+The payment itself is created UNBOOKED; book it with fortnox_bookkeep_supplier_invoice_payment, or remove it with fortnox_delete_supplier_invoice_payment.
 The mode of payment decides the credit account (e.g. a bank account such as 1930).
 amount is in the invoice currency. For a foreign-currency invoice also give amount_sek (what the bank
 charged); without it the invoice's own rate is used.`,
