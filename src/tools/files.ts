@@ -185,6 +185,16 @@ export function checkUploadName(name: string): string {
   return type;
 }
 
+/**
+ * Refuses a path or name whose extension, as given, is not PDF/image, before the file is looked up:
+ * the type rule then shows even when the file does not exist. A name without an extension is left to
+ * the lookup; the resolved path is checked again afterwards (a loose match can pick another name).
+ */
+export function checkGivenName(input: string): void {
+  const p = resolveLocalPath(input);
+  if (extname(p)) checkUploadName(p);
+}
+
 async function uploadOne(content: Buffer, name: string, folderId?: string) {
   const type = checkUploadName(name);
   const res = await fortnoxUpload<{ File: { Id: string; Name: string; Size?: number } }>(
@@ -230,6 +240,8 @@ Pass link_to to also attach it to a supplier invoice or a voucher in the same ca
       if (!!p.file_path === !!p.content_base64) throw new Error("Provide exactly one of file_path or content_base64.");
       if (p.content_base64 && !p.file_name) throw new Error("file_name is required with content_base64.");
       if (p.link_to) checkLinkTarget(p.link_to);
+      if (p.file_name) checkUploadName(p.file_name);
+      if (p.file_path) checkGivenName(p.file_path);
       const path = p.file_path ? await findLocalFile(p.file_path) : undefined;
       const name = p.file_name || basename(path!);
       checkUploadName(name);
@@ -284,7 +296,10 @@ Uploading alone books nothing.`,
         let up: Awaited<ReturnType<typeof uploadOne>> | null = null;
         try {
           if (f.link_to) checkLinkTarget(f.link_to);
-          if (p.files) path = await findLocalFile(f.path);
+          if (p.files) {
+            checkGivenName(f.path);
+            path = await findLocalFile(f.path);
+          }
           checkUploadName(path);
           up = await uploadOne(await readFile(path), basename(path), p.folder_id);
         } catch (e) {

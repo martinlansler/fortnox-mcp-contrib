@@ -1,9 +1,19 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+
+vi.mock("../services/api.js", () => ({
+  fortnoxRequest: vi.fn(),
+  fetchAllPages: vi.fn(),
+  fortnoxUpload: vi.fn()
+}));
+
 import { mkdtemp, writeFile, utimes } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { resolveLocalPath, checkLinkTarget, findLocalFile, checkUploadName, registerFileTools, uploadSearchDirs } from "./files.js";
+import { fortnoxUpload } from "../services/api.js";
+import {
+  resolveLocalPath, checkLinkTarget, findLocalFile, checkUploadName, checkGivenName, registerFileTools, uploadSearchDirs
+} from "./files.js";
 
 describe("resolveLocalPath", () => {
   it("maps Windows paths to WSL", () => {
@@ -81,5 +91,91 @@ describe("registerFileTools", () => {
     const remote = tools(false);
     expect(remote.fortnox_upload_files).toBeUndefined();
     expect("file_path" in remote.fortnox_upload_to_inbox.inputSchema.shape).toBe(false);
+  });
+});
+
+describe("checkGivenName", () => {
+  it("refuses a given extension that is not PDF/image", () => {
+    expect(() => checkGivenName("notes.txt")).toThrow(/Only PDF and image/);
+    expect(() => checkGivenName("C:\\Users\\alice\\Downloads\\report.docx")).toThrow(/Only PDF and image/);
+    expect(() => checkGivenName("~/invoice.PDF")).not.toThrow();
+  });
+  it("leaves a name without an extension to the lookup", () => {
+    expect(() => checkGivenName("invoice-1001")).not.toThrow();
+    // A dot in a folder name is not the file's extension.
+    expect(() => checkGivenName("/home/alice/my.docs/invoice-1001")).not.toThrow();
+  });
+});
+
+describe("upload tools: file type before file lookup", () => {
+  type Handler = (args: Record<string, unknown>) => Promise<{ content: Array<{ text: string }>; isError?: boolean }>;
+  const upload = vi.mocked(fortnoxUpload);
+  let dir: string;
+  let savedDirs: string | undefined;
+
+  const tool = (name: string): Handler => {
+    const tools = new Map<string, Handler>();
+    const server = { registerTool: (n: string, _def: unknown, handler: Handler) => tools.set(n, handler) };
+    registerFileTools(server as never, { allowLocalFiles: true });
+    return tools.get(name)!;
+  };
+  const text = async (name: string, args: Record<string, unknown>) => (await tool(name)(args)).content[0].text;
+
+  beforeEach(async () => {
+    upload.mockReset();
+    upload.mockImplementation(async (_e, content, name) => ({ File: { Id: "file-1", Name: name, Size: content.length } }) as never);
+    dir = await mkdtemp(join(tmpdir(), "fx-u-"));
+    savedDirs = process.env.FORTNOX_UPLOAD_DIRS;
+    process.env.FORTNOX_UPLOAD_DIRS = dir;
+  });
+  afterEach(() => {
+    if (savedDirs === undefined) delete process.env.FORTNOX_UPLOAD_DIRS;
+    else process.env.FORTNOX_UPLOAD_DIRS = savedDirs;
+  });
+
+  it("upload_to_inbox states the type rule for a missing non-PDF file", async () => {
+    const out = await text("fortnox_upload_to_inbox", { file_path: "notes.txt" });
+    expect(out).toMatch(/Only PDF and image/);
+    expect(out).not.toMatch(/Found no file/);
+    expect(upload).not.toHaveBeenCalled();
+  });
+
+  it("upload_to_inbox checks file_name before the lookup too", async () => {
+    const out = await text("fortnox_upload_to_inbox", { file_path: "invoice-1001.pdf", file_name: "invoice-1001.txt" });
+    expect(out).toMatch(/Only PDF and image/);
+    expect(upload).not.toHaveBeenCalled();
+  });
+
+  it("upload_to_inbox still reports a missing PDF as not found", async () => {
+    expect(await text("fortnox_upload_to_inbox", { file_path: "invoice-1001.pdf" })).toMatch(/Found no file/);
+  });
+
+  it("upload_to_inbox still checks the resolved path", async () => {
+    await writeFile(join(dir, "invoice-1001"), "x");
+    // No extension given: the lookup finds the file, then its path is refused.
+    expect(await text("fortnox_upload_to_inbox", { file_path: "invoice-1001" })).toMatch(/Only PDF and image/);
+    // A PDF file_name does not cover for a resolved file that is not a PDF.
+    expect(await text("fortnox_upload_to_inbox", { file_path: "invoice-1001", file_name: "invoice-1001.pdf" }))
+      .toMatch(/Only PDF and image/);
+    expect(upload).not.toHaveBeenCalled();
+  });
+
+  it("upload_to_inbox uploads a loosely matched PDF", async () => {
+    await writeFile(join(dir, "invoice-1001 (1).pdf"), "pdf");
+    const out = JSON.parse(await text("fortnox_upload_to_inbox", { file_path: "invoice-1001 1.pdf" }));
+    expect(out).toMatchObject({ success: true, file_id: "file-1", source_path: join(dir, "invoice-1001 (1).pdf") });
+    expect(upload).toHaveBeenCalledTimes(1);
+  });
+
+  it("upload_files states the type rule per listed file before the lookup", async () => {
+    await writeFile(join(dir, "scan"), "x");
+    const out = JSON.parse(await text("fortnox_upload_files", {
+      files: [{ path: "notes.txt" }, { path: "missing.pdf" }, { path: "scan" }]
+    }));
+    expect(out.uploaded).toBe(0);
+    expect(out.results[0].error).toMatch(/Only PDF and image/);
+    expect(out.results[1].error).toMatch(/Found no file/);
+    expect(out.results[2].error).toMatch(/Only PDF and image/);
+    expect(upload).not.toHaveBeenCalled();
   });
 });
