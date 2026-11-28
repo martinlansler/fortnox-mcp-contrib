@@ -89,7 +89,7 @@ const CreatePaymentSchema = z.object({
     .describe("Fortnox mode of payment code; it decides the credit account (see fortnox_list_modes_of_payment)"),
   information: z.string().max(100).optional().describe("Payment information text"),
   allow_overpayment: z.boolean().optional()
-    .describe("Register even if amount exceeds the invoice's remaining balance (or the invoice is already paid). Cancelled, unbooked and credit-note invoices are always refused.")
+    .describe("Register even if amount exceeds the invoice's remaining balance (or the invoice is already paid). Cancelled invoices, credit notes and (under the accrual method) unbooked invoices are always refused.")
 }).strict();
 
 const PaymentNumberSchema = z.object({
@@ -311,19 +311,26 @@ async function findDuplicateInvoices(supplierNumber: string, invoiceNumber: stri
   return matchDuplicates(all.items, supplierNumber, invoiceNumber);
 }
 
-/** Why a payment of `amount` must not be registered on this invoice, or null when it may. */
+const isUnbooked = (inv: { Booked?: boolean | string }) => inv.Booked === false || inv.Booked === "false";
+
+/**
+ * Why a payment of `amount` must not be registered on this invoice, or null when it may.
+ * `refuseUnbooked` is for accrual-method companies, where Fortnox only takes payments on
+ * booked invoices; under the cash method an invoice is booked together with its payment.
+ */
 export function checkPayment(
   inv: { Balance?: string | number; Cancelled?: boolean | string; Booked?: boolean | string },
   amount: number,
-  allowOverpayment = false
+  allowOverpayment = false,
+  refuseUnbooked = true
 ): string | null {
   const yes = (v: unknown) => v === true || v === "true";
   if (yes(inv.Cancelled)) return "The invoice is cancelled.";
   const balance = Number(inv.Balance ?? 0);
   if (balance < -0.005) return "This is a credit note (negative balance); registering its refund is not supported by this tool.";
-  // Fortnox refuses payments on unbooked invoices ("Fakturan är inte bokförd"). Only an explicit
-  // false counts: a response without the field is left for Fortnox to judge.
-  if (inv.Booked === false || inv.Booked === "false") {
+  // Under the accrual method Fortnox refuses payments on unbooked invoices ("Fakturan är inte
+  // bokförd"). Only an explicit false counts: a response without the field is left to Fortnox.
+  if (refuseUnbooked && isUnbooked(inv)) {
     return "The invoice isn't booked yet. Book it first (fortnox_bookkeep_supplier_invoice); " +
       "Fortnox doesn't accept payments on unbooked invoices.";
   }
@@ -335,8 +342,21 @@ export function checkPayment(
   return null;
 }
 
+/**
+ * Whether the financial year holding `date` uses the accrual method. Unknown (no date, no year,
+ * or the lookup failed) counts as not accrual, so the payment is left for Fortnox to judge.
+ */
+async function usesAccrualMethod(date: string | undefined): Promise<boolean> {
+  if (!date) return false;
+  try {
+    const res = await fortnoxRequest<{ FinancialYears?: Array<{ AccountingMethod?: string }> }>(
+      "/3/financialyears", "GET", undefined, { date });
+    return (res.FinancialYears?.[0]?.AccountingMethod || "").toUpperCase() === "ACCRUAL";
+  } catch { return false; }
+}
+
 type PaymentInvoiceApi = {
-  Balance?: string | number; Cancelled?: boolean | string; Booked?: boolean | string;
+  Balance?: string | number; Cancelled?: boolean | string; Booked?: boolean | string; InvoiceDate?: string;
   Currency?: string; CurrencyRate?: string | number; CurrencyUnit?: string | number;
 };
 
@@ -554,9 +574,10 @@ IRREVERSIBLE: a booked invoice can no longer be edited or cancelled via the API;
 
   server.registerTool("fortnox_create_supplier_invoice_payment", {
     title: "Register Supplier Invoice Payment (unbooked)",
-    description: `Register a payment against a BOOKED supplier invoice. Fortnox refuses
-payments on unbooked invoices, so book the invoice first with fortnox_bookkeep_supplier_invoice.
-The payment itself is created UNBOOKED; book it with fortnox_bookkeep_supplier_invoice_payment, or remove it with fortnox_delete_supplier_invoice_payment.
+    description: `Register a payment against a supplier invoice. Under the accrual method
+(fortnox_list_financial_years shows accounting_method) Fortnox only takes payments on BOOKED invoices,
+so book the invoice first with fortnox_bookkeep_supplier_invoice; under the cash method the invoice
+is booked with its payment. The payment itself is created UNBOOKED; book it with fortnox_bookkeep_supplier_invoice_payment, or remove it with fortnox_delete_supplier_invoice_payment.
 The mode of payment decides the credit account (e.g. a bank account such as 1930).
 amount is in the invoice currency. For a foreign-currency invoice also give amount_sek (what the bank
 charged); without it the invoice's own rate is used.`,
@@ -566,8 +587,10 @@ charged); without it the invoice's own rate is used.`,
     try {
       const inv = (await fortnoxRequest<{ SupplierInvoice: PaymentInvoiceApi }>(
         `/3/supplierinvoices/${enc(p.given_number)}`)).SupplierInvoice;
+      // Only an unbooked invoice needs the accounting method, so most payments skip the lookup.
+      const refuseUnbooked = isUnbooked(inv) && await usesAccrualMethod(inv.InvoiceDate);
       // Balance is in the invoice currency, like amount.
-      const refusal = checkPayment(inv, p.amount, p.allow_overpayment);
+      const refusal = checkPayment(inv, p.amount, p.allow_overpayment, refuseUnbooked);
       if (refusal) return buildErrorResponse(new Error(`${refusal} Nothing was registered.`));
       const body: Record<string, unknown> = {
         InvoiceNumber: p.given_number,
