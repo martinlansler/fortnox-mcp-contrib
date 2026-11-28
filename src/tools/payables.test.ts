@@ -116,6 +116,27 @@ describe("checkPayment", () => {
     expect(checkPayment({ Balance: 100, Cancelled: true }, 50, true)).toMatch(/cancelled/);
     expect(checkPayment({ Balance: -200 }, 50, true)).toMatch(/credit note/);
   });
+  it("refuses an unbooked invoice, even with allow_overpayment", () => {
+    for (const Booked of [false, "false"] as const) {
+      const msg = checkPayment({ Balance: 100, Booked }, 50);
+      expect(msg).toMatch(/isn't booked yet/);
+      expect(msg).toMatch(/fortnox_bookkeep_supplier_invoice/);
+      expect(checkPayment({ Balance: 100, Booked }, 50, true)).toMatch(/isn't booked yet/);
+    }
+  });
+  it("allows a booked invoice and leaves a missing Booked field to Fortnox", () => {
+    expect(checkPayment({ Balance: 100, Booked: true }, 50)).toBeNull();
+    expect(checkPayment({ Balance: 100, Booked: "true" }, 50)).toBeNull();
+    expect(checkPayment({ Balance: 100 }, 50)).toBeNull();
+  });
+  it("reports cancelled and credit notes before the booking state", () => {
+    expect(checkPayment({ Balance: 100, Cancelled: true, Booked: false }, 50)).toMatch(/cancelled/);
+    expect(checkPayment({ Balance: -200, Booked: false }, 50)).toMatch(/credit note/);
+  });
+  it("checks the booking state before the balance", () => {
+    expect(checkPayment({ Balance: 0, Booked: false }, 50)).toMatch(/isn't booked yet/);
+    expect(checkPayment({ Balance: 100, Booked: false }, 125)).toMatch(/isn't booked yet/);
+  });
 });
 
 describe("prepareRows", () => {
