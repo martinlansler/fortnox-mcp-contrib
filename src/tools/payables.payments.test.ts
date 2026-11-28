@@ -146,7 +146,7 @@ describe("fortnox_create_supplier_invoice_payment on an unbooked invoice", () =>
     if (endpoint === "/3/supplierinvoices/7") return invoice() as never;
     if (endpoint === "/3/financialyears") {
       if (method instanceof Error) throw method;
-      return { FinancialYears: [{ Id: 3, AccountingMethod: method }] } as never;
+      return { FinancialYears: [{ Id: 3, FromDate: "2026-01-01", ToDate: "2026-12-31", AccountingMethod: method }] } as never;
     }
     if (endpoint === "/3/supplierinvoicepayments" && verb === "POST") {
       return { SupplierInvoicePayment: { Number: 9, InvoiceNumber: "7", Amount: 100, Booked: false } } as never;
@@ -180,6 +180,38 @@ describe("fortnox_create_supplier_invoice_payment on an unbooked invoice", () =>
 
   it("leaves it to Fortnox when the accounting method can't be read", async () => {
     mockFortnox(new Error("Fortnox API error 500"));
+    await tool("fortnox_create_supplier_invoice_payment")(args);
+    expect(posts()).toHaveLength(1);
+  });
+
+  it("uses the year that contains the invoice date, whatever order Fortnox returns the years in", async () => {
+    const years = [
+      { Id: 1, FromDate: "2025-01-01", ToDate: "2025-12-31", AccountingMethod: "CASH" },
+      { Id: 2, FromDate: "2026-01-01", ToDate: "2026-12-31", AccountingMethod: "ACCRUAL" }
+    ];
+    for (const order of [years, [...years].reverse()]) {
+      request.mockReset();
+      request.mockImplementation(async (endpoint: string, verb?: string) => {
+        if (endpoint === "/3/supplierinvoices/7") return invoice() as never;
+        if (endpoint === "/3/financialyears") return { FinancialYears: order } as never;
+        if (endpoint === "/3/supplierinvoicepayments" && verb === "POST") return { SupplierInvoicePayment: { Number: 9 } } as never;
+        throw new Error(`unexpected ${verb ?? "GET"} ${endpoint}`);
+      });
+      const res = await tool("fortnox_create_supplier_invoice_payment")(args);
+      expect(res.content[0].text).toMatch(/isn't booked yet/);
+      expect(posts()).toEqual([]);
+    }
+  });
+
+  it("leaves it to Fortnox when no returned year contains the invoice date", async () => {
+    request.mockImplementation(async (endpoint: string, verb?: string) => {
+      if (endpoint === "/3/supplierinvoices/7") return invoice() as never;
+      if (endpoint === "/3/financialyears") {
+        return { FinancialYears: [{ Id: 1, FromDate: "2025-01-01", ToDate: "2025-12-31", AccountingMethod: "ACCRUAL" }] } as never;
+      }
+      if (endpoint === "/3/supplierinvoicepayments" && verb === "POST") return { SupplierInvoicePayment: { Number: 9 } } as never;
+      throw new Error(`unexpected ${verb ?? "GET"} ${endpoint}`);
+    });
     await tool("fortnox_create_supplier_invoice_payment")(args);
     expect(posts()).toHaveLength(1);
   });
