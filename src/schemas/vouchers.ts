@@ -154,6 +154,7 @@ export const AccountActivitySchema = z.object({
     .optional()
     .describe("Single account number to filter by (1000-9999)"),
   account_numbers: z.array(z.number().int().min(1000).max(9999))
+    .min(1)
     .max(20)
     .optional()
     .describe("Multiple account numbers to filter by (max 20)"),

@@ -29,7 +29,7 @@ async function serverWithAllTools() {
   const dir = fileURLToPath(new URL(".", import.meta.url));
   const modules = readdirSync(dir).filter((f) => f.endsWith(".ts") && !f.endsWith(".test.ts"));
   for (const file of modules) {
-    const mod = await import(`./${file}`);
+    const mod = await import(/* @vite-ignore */ `./${file}`);
     for (const [name, fn] of Object.entries(mod)) {
       if (name.startsWith("register") && typeof fn === "function") (fn as (s: McpServer) => void)(server);
     }

@@ -71,6 +71,15 @@ describe("fortnox_account_activity", () => {
     await client.close();
   });
 
+  it("refuses an empty account_numbers list, before calling Fortnox", async () => {
+    const client = await connectedClient();
+    const res = await client.callTool({ name: "fortnox_account_activity", arguments: { account_numbers: [] } });
+    expect(res.isError).toBe(true);
+    expect(fetchAll).not.toHaveBeenCalled();
+    expect(request).not.toHaveBeenCalled();
+    await client.close();
+  });
+
   it("accepts a single account_number", async () => {
     const client = await connectedClient();
     const res = await client.callTool({ name: "fortnox_account_activity", arguments: { account_number: 1930, response_format: "json" } });
