@@ -65,8 +65,8 @@ describe("invoiceCurrency and totalsByCurrency", () => {
       { GivenNumber: "3", SupplierNumber: "1", Total: 50, Balance: 50, Currency: "EUR" }
     ]);
     expect(totals).toEqual([
-      { currency: "EUR", count: 2, total_invoice_amount: 150, total_balance: 150 },
-      { currency: "SEK", count: 1, total_invoice_amount: 1000, total_balance: 400 }
+      { currency: "SEK", count: 1, total_invoice_amount: 1000, total_balance: 400 },
+      { currency: "EUR", count: 2, total_invoice_amount: 150, total_balance: 150 }
     ]);
   });
 });
@@ -116,8 +116,8 @@ describe("fortnox_payables_report currencies", () => {
       total_payable_balance: null,
       unique_suppliers: 2,
       by_currency: [
-        { currency: "EUR", count: 1, total_invoice_amount: 100, total_balance: 100 },
         { currency: "SEK", count: 1, total_invoice_amount: 1000, total_balance: 1000 },
+        { currency: "EUR", count: 1, total_invoice_amount: 100, total_balance: 100 },
         { currency: "USD", count: 2, total_invoice_amount: 500, total_balance: 500 }
       ]
     });
@@ -126,7 +126,7 @@ describe("fortnox_payables_report currencies", () => {
     // A bucket that mixes currencies has no single total; one with a single currency keeps it.
     expect(out.by_age_bucket[0]).toEqual({
       bucket: "not_due", count: 2, currency: null, total_balance: null,
-      by_currency: [{ currency: "EUR", count: 1, total_balance: 100 }, { currency: "SEK", count: 1, total_balance: 1000 }]
+      by_currency: [{ currency: "SEK", count: 1, total_balance: 1000 }, { currency: "EUR", count: 1, total_balance: 100 }]
     });
     expect(out.by_age_bucket[1]).toMatchObject({ bucket: "1-30 days", count: 2, currency: "USD", total_balance: 500 });
 
@@ -135,13 +135,13 @@ describe("fortnox_payables_report currencies", () => {
       { supplier: "Globex Ltd", count: 2, currency: "USD", total_balance: 500, by_currency: [{ currency: "USD", count: 2, total_balance: 500 }] },
       {
         supplier: "Acme AB", count: 2, currency: null, total_balance: null,
-        by_currency: [{ currency: "EUR", count: 1, total_balance: 100 }, { currency: "SEK", count: 1, total_balance: 1000 }]
+        by_currency: [{ currency: "SEK", count: 1, total_balance: 1000 }, { currency: "EUR", count: 1, total_balance: 100 }]
       }
     ]);
 
-    // Invoices are ordered by currency, then balance; each carries its currency.
+    // Invoices are ordered by currency (SEK first), then balance; each carries its currency.
     expect(out.invoices.map((i: { given_number: string; currency: string; balance: number }) => [i.given_number, i.currency, i.balance]))
-      .toEqual([["2", "EUR", 100], ["1", "SEK", 1000], ["4", "USD", 300], ["3", "USD", 200]]);
+      .toEqual([["1", "SEK", 1000], ["2", "EUR", 100], ["4", "USD", 300], ["3", "USD", 200]]);
   });
 
   it("shows the currency on every amount in markdown, per currency when mixed", async () => {
@@ -152,7 +152,7 @@ describe("fortnox_payables_report currencies", () => {
 
     const text = await markdown();
 
-    expect(text).toMatch(/2 currencies \(EUR, SEK\)/);
+    expect(text).toMatch(/2 currencies \(SEK, EUR\)/);
     expect(text).toContain("| **Total Payable (EUR)** | **100,00 EUR** |");
     expect(text).toContain("| **Total Payable (SEK)** | **1 000,00 SEK** |");
     expect(text).not.toContain("1 100,00");

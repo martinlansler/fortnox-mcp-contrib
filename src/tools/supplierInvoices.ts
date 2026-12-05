@@ -171,7 +171,7 @@ export function totalsByCurrency(invoices: FortnoxSupplierInvoiceListItem[]): Cu
     t.total_balance += inv.Balance || 0;
     totals.set(currency, t);
   }
-  return Array.from(totals.values()).sort((a, b) => a.currency.localeCompare(b.currency));
+  return Array.from(totals.values()).sort((a, b) => compareCurrency(a.currency, b.currency));
 }
 
 /**
@@ -200,8 +200,13 @@ function groupSummary(items: FortnoxSupplierInvoiceListItem[]) {
 }
 
 /** Order invoices by currency code, then by balance (largest first) within a currency. */
+/** SEK (the books' own currency) first, then the other currencies in code order. */
+export function compareCurrency(a: string, b: string): number {
+  return (a === "SEK" ? 0 : 1) - (b === "SEK" ? 0 : 1) || a.localeCompare(b);
+}
+
 function byCurrencyThenBalance(a: FortnoxSupplierInvoiceListItem, b: FortnoxSupplierInvoiceListItem): number {
-  return invoiceCurrency(a).localeCompare(invoiceCurrency(b)) || (b.Balance || 0) - (a.Balance || 0);
+  return compareCurrency(invoiceCurrency(a), invoiceCurrency(b)) || (b.Balance || 0) - (a.Balance || 0);
 }
 
 /**
@@ -684,14 +689,14 @@ Examples:
           bySupplier.get(key)!.push(inv);
         }
 
-        // Suppliers ordered by currency, then by balance; a supplier with several currencies last.
+        // Suppliers ordered by currency (SEK first), then by balance; a supplier with several currencies last.
         const supplierGroups = Array.from(bySupplier.entries())
           .map(([supplier, items]) => ({ supplier, ...groupSummary(items) }))
           .sort((a, b) => {
             if (a.currency === null || b.currency === null) {
               return (a.currency === null ? 1 : 0) - (b.currency === null ? 1 : 0);
             }
-            return a.currency.localeCompare(b.currency) || (b.total_balance ?? 0) - (a.total_balance ?? 0);
+            return compareCurrency(a.currency, b.currency) || (b.total_balance ?? 0) - (a.total_balance ?? 0);
           });
 
         const sortedInvoices = [...invoices].sort(byCurrencyThenBalance);
