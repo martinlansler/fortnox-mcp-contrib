@@ -199,12 +199,12 @@ function groupSummary(items: FortnoxSupplierInvoiceListItem[]) {
   };
 }
 
-/** Order invoices by currency code, then by balance (largest first) within a currency. */
 /** SEK (the books' own currency) first, then the other currencies in code order. */
 export function compareCurrency(a: string, b: string): number {
   return (a === "SEK" ? 0 : 1) - (b === "SEK" ? 0 : 1) || a.localeCompare(b);
 }
 
+/** Order invoices SEK first, then by currency code, then by balance (largest first). */
 function byCurrencyThenBalance(a: FortnoxSupplierInvoiceListItem, b: FortnoxSupplierInvoiceListItem): number {
   return compareCurrency(invoiceCurrency(a), invoiceCurrency(b)) || (b.Balance || 0) - (a.Balance || 0);
 }
