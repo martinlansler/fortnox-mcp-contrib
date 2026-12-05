@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 
 vi.mock("../services/api.js", () => ({
   fortnoxRequest: vi.fn(),
@@ -6,7 +6,7 @@ vi.mock("../services/api.js", () => ({
 }));
 
 import { fetchAllPages, fortnoxRequest } from "../services/api.js";
-import { registerPayablesTools } from "./payables.js";
+import { registerPayablesTools, paymentDetails, isTransientError, retryDelayMs } from "./payables.js";
 
 const request = vi.mocked(fortnoxRequest);
 const pages = vi.mocked(fetchAllPages);
@@ -136,6 +136,104 @@ describe("fortnox_list_supplier_invoice_payments", () => {
   });
 });
 
+// Errors as fortnoxRequest throws them (FortnoxApiError): the message plus the HTTP status.
+const apiError = (status: number, retryAfterMs?: number) =>
+  Object.assign(new Error(`Fortnox API error ${status}`), { status, retryAfterMs });
+
+describe("payment detail retries", () => {
+  const waits: number[] = [];
+  const wait = async (ms: number) => { waits.push(ms); };
+  const endpoints = () => request.mock.calls.map((c) => c[0]);
+
+  beforeEach(() => { waits.length = 0; });
+
+  it("classifies 429 and 5xx as transient, other errors not", () => {
+    expect(isTransientError(apiError(429))).toBe(true);
+    expect(isTransientError(apiError(500))).toBe(true);
+    expect(isTransientError(apiError(503))).toBe(true);
+    expect(isTransientError(apiError(400))).toBe(false);
+    expect(isTransientError(apiError(401))).toBe(false);
+    expect(isTransientError(apiError(404))).toBe(false);
+    expect(isTransientError(new Error("Fortnox API error 500"))).toBe(false);
+    expect(isTransientError(undefined)).toBe(false);
+  });
+
+  it("waits Retry-After when given (capped), else a short default", () => {
+    expect(retryDelayMs(apiError(429, 2000))).toBe(2000);
+    expect(retryDelayMs(apiError(429, 0))).toBe(0);
+    expect(retryDelayMs(apiError(429, 600000))).toBe(10000);
+    expect(retryDelayMs(apiError(503))).toBe(1000);
+  });
+
+  it("retries a rate-limited detail call once, after Retry-After", async () => {
+    request.mockRejectedValueOnce(apiError(429, 2000)).mockResolvedValueOnce(detail(1) as never);
+
+    const out = await paymentDetails([listItem(1)] as never, wait);
+
+    expect(endpoints()).toEqual(["/3/supplierinvoicepayments/1", "/3/supplierinvoicepayments/1"]);
+    expect(waits).toEqual([2000]);
+    expect(out[0]).toMatchObject({ payment_number: 1, mode_of_payment: "BG", voucher: "E41" });
+    expect(out[0].detail_error).toBeUndefined();
+  });
+
+  it("retries a server error once, after the default pause", async () => {
+    request.mockRejectedValueOnce(apiError(502)).mockResolvedValueOnce(detail(1) as never);
+
+    const out = await paymentDetails([listItem(1)] as never, wait);
+
+    expect(request).toHaveBeenCalledTimes(2);
+    expect(waits).toEqual([1000]);
+    expect(out[0].detail_error).toBeUndefined();
+  });
+
+  it("reports detail_error when the retry fails too, and goes on with the next payment", async () => {
+    request
+      .mockRejectedValueOnce(apiError(429))
+      .mockRejectedValueOnce(apiError(429))
+      .mockResolvedValueOnce(detail(2) as never);
+
+    const out = await paymentDetails([listItem(1), listItem(2)] as never, wait);
+
+    expect(endpoints()).toEqual([
+      "/3/supplierinvoicepayments/1", "/3/supplierinvoicepayments/1", "/3/supplierinvoicepayments/2"
+    ]);
+    expect(waits).toEqual([1000]);
+    expect(out[0]).toMatchObject({ payment_number: 1, amount_sek: 1000, voucher: null,
+      detail_error: "Fortnox API error 429 (after one retry)" });
+    expect(out[1]).toMatchObject({ payment_number: 2, voucher: "E42" });
+  });
+
+  it("does not retry client errors such as 401 and 404", async () => {
+    request.mockRejectedValueOnce(apiError(401)).mockRejectedValueOnce(apiError(404));
+
+    const out = await paymentDetails([listItem(1), listItem(2)] as never, wait);
+
+    expect(request).toHaveBeenCalledTimes(2);
+    expect(waits).toEqual([]);
+    expect(out.map((p) => p.detail_error)).toEqual(["Fortnox API error 401", "Fortnox API error 404"]);
+  });
+
+  describe("through the tool, with the real pause", () => {
+    beforeEach(() => { vi.useFakeTimers(); });
+    afterEach(() => { vi.useRealTimers(); });
+
+    it("waits before the retry and then fills in the details", async () => {
+      pages.mockResolvedValue({ items: [listItem(1)], total: 1, truncated: false } as never);
+      request.mockRejectedValueOnce(apiError(503)).mockResolvedValueOnce(detail(1) as never);
+
+      const pending = call({ given_number: "7" });
+      await vi.advanceTimersByTimeAsync(999);
+      expect(request).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(1);
+      const out = await pending;
+
+      expect(request).toHaveBeenCalledTimes(2);
+      expect(out.payments[0]).toMatchObject({ payment_number: 1, mode_of_payment: "BG" });
+      expect(out.payments[0].detail_error).toBeUndefined();
+    });
+  });
+});
+
 describe("fortnox_create_supplier_invoice_payment on an unbooked invoice", () => {
   const args = { given_number: "7", amount: 100, payment_date: "2026-03-15", mode_of_payment: "BG" };
   const invoice = (extra: Record<string, unknown> = {}) =>
@@ -222,5 +320,66 @@ describe("fortnox_create_supplier_invoice_payment on an unbooked invoice", () =>
     await tool("fortnox_create_supplier_invoice_payment")(args);
     expect(request.mock.calls.map((c) => c[0])).not.toContain("/3/financialyears");
     expect(posts()).toHaveLength(1);
+  });
+});
+
+describe("fortnox_create_supplier_invoice_payment on a credit note (refund)", () => {
+  const creditNote = (extra: Record<string, unknown> = {}) =>
+    ({ SupplierInvoice: { Credit: true, Balance: -200, Total: -200, Booked: true, Currency: "SEK", InvoiceDate: "2026-03-01", ...extra } });
+  const posted = () => request.mock.calls.filter((c) => c[1] === "POST").map((c) => (c[2] as { SupplierInvoicePayment: Record<string, unknown> }).SupplierInvoicePayment);
+
+  const mockFortnox = (inv: unknown) => request.mockImplementation(async (endpoint: string, verb?: string) => {
+    if (endpoint === "/3/supplierinvoices/7") return inv as never;
+    if (endpoint === "/3/supplierinvoicepayments" && verb === "POST") {
+      return { SupplierInvoicePayment: { Number: 9, InvoiceNumber: "7", Amount: -200, Booked: false } } as never;
+    }
+    throw new Error(`unexpected ${verb ?? "GET"} ${endpoint}`);
+  });
+  const args = { given_number: "7", payment_date: "2026-03-20", mode_of_payment: "BG" };
+
+  it("registers the refund as a negative payment", async () => {
+    mockFortnox(creditNote());
+    const res = await tool("fortnox_create_supplier_invoice_payment")({ ...args, amount: 200 });
+    expect(res.isError).toBeFalsy();
+    expect(JSON.parse(res.content[0].text)).toMatchObject({ success: true, refund: true });
+    expect(posted()).toEqual([expect.objectContaining({ InvoiceNumber: "7", Amount: -200, ModeOfPayment: "BG" })]);
+  });
+
+  it("refuses a refund larger than the remaining credit, unless allow_overpayment", async () => {
+    mockFortnox(creditNote({ Balance: -50 }));
+    const res = await tool("fortnox_create_supplier_invoice_payment")({ ...args, amount: 200 });
+    expect(res.content[0].text).toMatch(/exceeds the credit note's remaining credit 50\.00.*Nothing was registered/s);
+    expect(posted()).toEqual([]);
+    await tool("fortnox_create_supplier_invoice_payment")({ ...args, amount: 200, allow_overpayment: true });
+    expect(posted()).toEqual([expect.objectContaining({ Amount: -200 })]);
+  });
+
+  it("refuses a second refund on a fully refunded credit note", async () => {
+    mockFortnox(creditNote({ Balance: 0 }));
+    const res = await tool("fortnox_create_supplier_invoice_payment")({ ...args, amount: 200 });
+    expect(res.content[0].text).toMatch(/already fully refunded/);
+    expect(posted()).toEqual([]);
+  });
+
+  it("keeps a normal invoice's payment positive", async () => {
+    mockFortnox({ SupplierInvoice: { Balance: 200, Total: 200, Booked: true, Currency: "SEK" } });
+    await tool("fortnox_create_supplier_invoice_payment")({ ...args, amount: 200 });
+    expect(posted()).toEqual([expect.objectContaining({ Amount: 200 })]);
+  });
+
+  it("keeps a payment on an overpaid ordinary invoice positive, and refuses it as a duplicate", async () => {
+    const overpaid = { SupplierInvoice: { Credit: false, Balance: -200, Total: 1000, Booked: true, Currency: "SEK" } };
+    mockFortnox(overpaid);
+    const res = await tool("fortnox_create_supplier_invoice_payment")({ ...args, amount: 100 });
+    expect(res.content[0].text).toMatch(/already fully paid/);
+    expect(posted()).toEqual([]);
+    await tool("fortnox_create_supplier_invoice_payment")({ ...args, amount: 100, allow_overpayment: true });
+    expect(posted()).toEqual([expect.objectContaining({ Amount: 100 })]);
+  });
+
+  it("negates both amounts of a foreign-currency refund", async () => {
+    mockFortnox(creditNote({ Balance: -100, Total: -100, Currency: "EUR", CurrencyRate: 11, CurrencyUnit: 1 }));
+    await tool("fortnox_create_supplier_invoice_payment")({ ...args, amount: 100, amount_sek: 1150 });
+    expect(posted()).toEqual([expect.objectContaining({ Amount: -1150, AmountCurrency: -100, Currency: "EUR", CurrencyRate: 11.5 })]);
   });
 });

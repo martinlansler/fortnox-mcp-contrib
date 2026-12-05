@@ -81,15 +81,15 @@ const GivenNumberSchema = z.object({
 
 const CreatePaymentSchema = z.object({
   given_number: z.string().min(1).describe("Supplier invoice löpnummer (GivenNumber) being paid"),
-  amount: z.number().positive().describe("Amount paid, in the invoice currency (e.g. USD for a USD invoice)"),
+  amount: z.number().positive().describe("Amount paid, in the invoice currency (e.g. USD for a USD invoice), always positive. On a credit note it is the refund the supplier paid back; the tool registers it as a negative payment."),
   amount_sek: z.number().positive().optional()
-    .describe("For a foreign-currency invoice: what the payment cost in SEK (the bank's amount). Omit to use the invoice's currency rate; Fortnox books any difference as exchange gain/loss."),
+    .describe("For a foreign-currency invoice: what the payment (or refund) came to in SEK (the bank's amount), always positive. Omit to use the invoice's currency rate; Fortnox books any difference as exchange gain/loss."),
   payment_date: date().describe("Payment date"),
   mode_of_payment: z.string().min(1).max(10)
     .describe("Fortnox mode of payment code; it decides the credit account (see fortnox_list_modes_of_payment)"),
   information: z.string().max(100).optional().describe("Payment information text"),
   allow_overpayment: z.boolean().optional()
-    .describe("Register even if amount exceeds the invoice's remaining balance (or the invoice is already paid). Cancelled invoices, credit notes and (under the accrual method) unbooked invoices are always refused.")
+    .describe("Register even if amount exceeds the invoice's remaining balance (or the credit note's remaining credit), or the invoice is already settled. Cancelled invoices and (under the accrual method) unbooked invoices are always refused.")
 }).strict();
 
 const PaymentNumberSchema = z.object({
@@ -314,12 +314,24 @@ async function findDuplicateInvoices(supplierNumber: string, invoiceNumber: stri
 const isUnbooked = (inv: { Booked?: boolean | string }) => inv.Booked === false || inv.Booked === "false";
 
 /**
+ * Whether this supplier invoice is a credit note, from Fortnox's Credit flag, or from a negative
+ * Total when the flag is missing. Never from the balance: an overpaid ordinary invoice also has a
+ * negative balance, and a payment on it must not be turned into a refund.
+ * A payment on a credit note is the refund the supplier pays back.
+ */
+export function isCreditNote(inv: { Credit?: boolean | string; Total?: string | number }): boolean {
+  if (inv.Credit === true || inv.Credit === "true") return true;
+  if (inv.Credit === false || inv.Credit === "false") return false;
+  return Number(inv.Total ?? 0) < -0.005;
+}
+
+/**
  * Why a payment of `amount` must not be registered on this invoice, or null when it may.
  * `refuseUnbooked` is for accrual-method companies, where Fortnox only takes payments on
  * booked invoices; under the cash method an invoice is booked together with its payment.
  */
 export function checkPayment(
-  inv: { Balance?: string | number; Cancelled?: boolean | string; Booked?: boolean | string },
+  inv: { Balance?: string | number; Total?: string | number; Credit?: boolean | string; Cancelled?: boolean | string; Booked?: boolean | string },
   amount: number,
   allowOverpayment = false,
   refuseUnbooked = true
@@ -327,7 +339,6 @@ export function checkPayment(
   const yes = (v: unknown) => v === true || v === "true";
   if (yes(inv.Cancelled)) return "The invoice is cancelled.";
   const balance = Number(inv.Balance ?? 0);
-  if (balance < -0.005) return "This is a credit note (negative balance); registering its refund is not supported by this tool.";
   // Under the accrual method Fortnox refuses payments on unbooked invoices ("Fakturan är inte
   // bokförd"). Only an explicit false counts: a response without the field is left to Fortnox.
   if (refuseUnbooked && isUnbooked(inv)) {
@@ -335,6 +346,15 @@ export function checkPayment(
       "Fortnox doesn't accept payments on unbooked invoices.";
   }
   if (allowOverpayment) return null;
+  if (isCreditNote(inv)) {
+    // amount is the refund, given as a positive number; the remaining credit is -balance.
+    const credit = -balance;
+    if (credit <= 0.005) return "The credit note is already fully refunded (balance 0) - is this a duplicate refund?";
+    if (amount > credit + 0.005) {
+      return `Refund ${amount.toFixed(2)} exceeds the credit note's remaining credit ${credit.toFixed(2)}.`;
+    }
+    return null;
+  }
   if (balance <= 0.005) return "The invoice is already fully paid (balance 0) - is this a duplicate payment?";
   if (amount > balance + 0.005) {
     return `Amount ${amount.toFixed(2)} exceeds the remaining balance ${balance.toFixed(2)}.`;
@@ -373,7 +393,7 @@ async function usesAccrualMethod(date: string | undefined): Promise<boolean> {
 }
 
 type PaymentInvoiceApi = {
-  Balance?: string | number; Cancelled?: boolean | string; Booked?: boolean | string; InvoiceDate?: string;
+  Balance?: string | number; Total?: string | number; Credit?: boolean | string; Cancelled?: boolean | string; Booked?: boolean | string; InvoiceDate?: string;
   Currency?: string; CurrencyRate?: string | number; CurrencyUnit?: string | number;
 };
 
@@ -472,22 +492,62 @@ function summarizePayment(p: PaymentApi) {
 
 const enc = encodeURIComponent;
 
+/** Pause before retrying a payment-detail call when the response gives no Retry-After. */
+export const DETAIL_RETRY_DELAY_MS = 1000;
+/** Longest Retry-After honoured before the single retry; a longer one is cut to this. */
+export const DETAIL_RETRY_MAX_DELAY_MS = 10000;
+
+/**
+ * Whether a failed call is worth one more try: a rate limit (429) or a Fortnox server error (5xx).
+ * fortnoxRequest does not retry by itself; its errors carry the HTTP status (FortnoxApiError).
+ * Client errors such as 401 or 404, and errors without a status, are not retried.
+ */
+export function isTransientError(e: unknown): boolean {
+  const status = (e as { status?: unknown } | null)?.status;
+  return typeof status === "number" && (status === 429 || (status >= 500 && status <= 599));
+}
+
+/** How long to wait before the retry: the response's Retry-After when given (capped), else a short pause. */
+export function retryDelayMs(e: unknown): number {
+  const ms = (e as { retryAfterMs?: unknown } | null)?.retryAfterMs;
+  return typeof ms === "number" && Number.isFinite(ms) && ms >= 0
+    ? Math.min(ms, DETAIL_RETRY_MAX_DELAY_MS)
+    : DETAIL_RETRY_DELAY_MS;
+}
+
+const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
 /**
  * Each payment summarised from GET /3/supplierinvoicepayments/{Number}, which (unlike the list
  * endpoint) returns ModeOfPayment, Information, the voucher and AmountCurrency. Fetched one at a time through
- * the rate-limited fortnoxRequest. A payment whose details cannot be fetched keeps its list
+ * the rate-limited fortnoxRequest. A call that fails with 429 or 5xx is retried once, after the
+ * response's Retry-After or a short pause. A payment whose details still cannot be fetched keeps its list
  * fields and says why in detail_error.
  */
-export async function paymentDetails(items: PaymentApi[]): Promise<Array<ReturnType<typeof summarizePayment> & { detail_error?: string }>> {
+export async function paymentDetails(
+  items: PaymentApi[],
+  wait: (ms: number) => Promise<void> = sleep
+): Promise<Array<ReturnType<typeof summarizePayment> & { detail_error?: string }>> {
   const out: Array<ReturnType<typeof summarizePayment> & { detail_error?: string }> = [];
   for (const item of items) {
+    const get = () => fortnoxRequest<{ SupplierInvoicePayment?: PaymentApi }>(
+      `/3/supplierinvoicepayments/${enc(String(item.Number))}`);
+    let retried = false;
     try {
-      const res = await fortnoxRequest<{ SupplierInvoicePayment?: PaymentApi }>(
-        `/3/supplierinvoicepayments/${enc(String(item.Number))}`);
+      let res: { SupplierInvoicePayment?: PaymentApi };
+      try {
+        res = await get();
+      } catch (e) {
+        if (!isTransientError(e)) throw e;
+        await wait(retryDelayMs(e));
+        retried = true;
+        res = await get();
+      }
       if (!res?.SupplierInvoicePayment) throw new Error("Fortnox returned no SupplierInvoicePayment");
       out.push(summarizePayment({ ...item, ...res.SupplierInvoicePayment }));
     } catch (e) {
-      out.push({ ...summarizePayment(item), detail_error: e instanceof Error ? e.message : String(e) });
+      const message = e instanceof Error ? e.message : String(e);
+      out.push({ ...summarizePayment(item), detail_error: retried ? `${message} (after one retry)` : message });
     }
   }
   return out;
@@ -597,7 +657,12 @@ so book the invoice first with fortnox_bookkeep_supplier_invoice; under the cash
 is booked with its payment. The payment itself is created UNBOOKED; book it with fortnox_bookkeep_supplier_invoice_payment, or remove it with fortnox_delete_supplier_invoice_payment.
 The mode of payment decides the credit account (e.g. a bank account such as 1930).
 amount is in the invoice currency. For a foreign-currency invoice also give amount_sek (what the bank
-charged); without it the invoice's own rate is used.`,
+charged); without it the invoice's own rate is used.
+Credit notes (a supplier invoice Fortnox marks as Credit): register the refund the supplier paid back
+the same way, with amount (and amount_sek) as positive numbers. The tool sends it to Fortnox as a
+negative payment, and refuses a refund larger than the remaining credit unless allow_overpayment.
+Offsetting a credit note against another invoice (kvittning) is not supported. Note: negative
+supplier invoice payments have not yet been checked against a real Fortnox company.`,
     inputSchema: CreatePaymentSchema,
     annotations: WRITE
   }, async (p) => {
@@ -609,16 +674,20 @@ charged); without it the invoice's own rate is used.`,
       // Balance is in the invoice currency, like amount.
       const refusal = checkPayment(inv, p.amount, p.allow_overpayment, refuseUnbooked);
       if (refusal) return buildErrorResponse(new Error(`${refusal} Nothing was registered.`));
+      // A refund on a credit note goes to Fortnox as a negative payment (not yet verified against
+      // a real company); the caller always gives positive amounts.
+      const refund = isCreditNote(inv);
+      const sign = refund ? -1 : 1;
       const body: Record<string, unknown> = {
         InvoiceNumber: p.given_number,
         PaymentDate: p.payment_date,
         ModeOfPayment: p.mode_of_payment,
-        ...paymentAmounts(inv, p.amount, p.amount_sek)
+        ...paymentAmounts(inv, sign * p.amount, p.amount_sek === undefined ? undefined : sign * p.amount_sek)
       };
       if (p.information) body.Information = p.information;
       const res = await fortnoxRequest<{ SupplierInvoicePayment: PaymentApi }>(
         "/3/supplierinvoicepayments", "POST", { SupplierInvoicePayment: body });
-      return json({ success: true, ...summarizePayment(res.SupplierInvoicePayment) });
+      return json({ success: true, ...(refund ? { refund: true } : {}), ...summarizePayment(res.SupplierInvoicePayment) });
     } catch (e) { return buildErrorResponse(e); }
   });
 
@@ -654,7 +723,8 @@ With given_number, each payment is fetched in full, so mode_of_payment, informat
 voucher_year and the amount in the invoice currency are filled in. Without given_number, Fortnox's
 list endpoint does not return those fields: mode_of_payment, information, voucher and voucher_year
 are null, and amount is null for foreign-currency payments - give given_number to see them.
-If a payment's details cannot be fetched, it keeps the list fields (those fields null) and carries
+A detail call that hits the rate limit (429) or a Fortnox server error (5xx) is retried once.
+If a payment's details still cannot be fetched, it keeps the list fields (those fields null) and carries
 detail_error with the reason, so a null there does not mean "none".`,
     inputSchema: z.object({ given_number: z.string().min(1).optional() }).strict(),
     annotations: READ

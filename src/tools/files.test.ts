@@ -10,7 +10,7 @@ import { mkdtemp, writeFile, utimes } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { fortnoxUpload } from "../services/api.js";
+import { fortnoxRequest, fortnoxUpload } from "../services/api.js";
 import {
   resolveLocalPath, checkLinkTarget, findLocalFile, checkUploadName, checkGivenName, registerFileTools, uploadSearchDirs
 } from "./files.js";
@@ -177,5 +177,70 @@ describe("upload tools: file type before file lookup", () => {
     expect(out.results[1].error).toMatch(/Found no file/);
     expect(out.results[2].error).toMatch(/Only PDF and image/);
     expect(upload).not.toHaveBeenCalled();
+  });
+});
+
+describe("unlink tools", () => {
+  type Handler = (args: Record<string, unknown>) => Promise<{ content: Array<{ text: string }>; isError?: boolean }>;
+  const request = vi.mocked(fortnoxRequest);
+  const tool = (name: string): Handler => {
+    const tools = new Map<string, Handler>();
+    const server = { registerTool: (n: string, _def: unknown, handler: Handler) => tools.set(n, handler) };
+    registerFileTools(server as never, { allowLocalFiles: false });
+    return tools.get(name)!;
+  };
+  const deletes = () => request.mock.calls.filter((c) => c[1] === "DELETE").map((c) => c[0]);
+
+  beforeEach(() => { request.mockReset(); });
+
+  it("are registered as destructive", () => {
+    const server = new McpServer({ name: "test", version: "0" });
+    registerFileTools(server, { allowLocalFiles: false });
+    const t = (server as unknown as { _registeredTools: Record<string, { annotations?: { destructiveHint?: boolean } }> })._registeredTools;
+    expect(t.fortnox_unlink_file_from_supplier_invoice.annotations?.destructiveHint).toBe(true);
+    expect(t.fortnox_unlink_file_from_voucher.annotations?.destructiveHint).toBe(true);
+  });
+
+  it("removes the supplier invoice connection when it belongs to that invoice", async () => {
+    request.mockImplementation(async (_e: string, m?: string) => (m === "DELETE" ? {} :
+      { SupplierInvoiceFileConnection: { FileId: "file-1", Name: "acme-inv-1001.pdf", SupplierInvoiceNumber: "7" } }) as never);
+    const res = await tool("fortnox_unlink_file_from_supplier_invoice")({ file_id: "file-1", given_number: "7" });
+    expect(res.isError).toBeFalsy();
+    expect(JSON.parse(res.content[0].text)).toMatchObject({ unlinked: true, file_id: "file-1", given_number: "7", file_deleted: false });
+    expect(deletes()).toEqual(["/3/supplierinvoicefileconnections/file-1"]);
+  });
+
+  it("refuses and removes nothing when the file is linked to another invoice", async () => {
+    request.mockResolvedValue({ SupplierInvoiceFileConnection: { FileId: "file-1", SupplierInvoiceNumber: "8" } } as never);
+    const res = await tool("fortnox_unlink_file_from_supplier_invoice")({ file_id: "file-1", given_number: "7" });
+    expect(res.isError).toBe(true);
+    expect(res.content[0].text).toMatch(/linked to supplier invoice 8, not 7\. Nothing was removed/);
+    expect(deletes()).toEqual([]);
+  });
+
+  it("removes the voucher connection when series, number and year match", async () => {
+    request.mockImplementation(async (_e: string, m?: string) => (m === "DELETE" ? {} :
+      { VoucherFileConnection: { FileId: "file-2", VoucherSeries: "A", VoucherNumber: "12", VoucherYear: 3 } }) as never);
+    const res = await tool("fortnox_unlink_file_from_voucher")({ file_id: "file-2", voucher_series: "A", voucher_number: 12, voucher_year: 3 });
+    expect(res.isError).toBeFalsy();
+    expect(JSON.parse(res.content[0].text)).toMatchObject({ unlinked: true, voucher: "A12", voucher_year: 3 });
+    expect(deletes()).toEqual(["/3/voucherfileconnections/file-2"]);
+  });
+
+  it("refuses a voucher connection in another series, number or year", async () => {
+    for (const other of [{ VoucherSeries: "B" }, { VoucherNumber: "13" }, { VoucherYear: 2 }, { VoucherYear: undefined }, { VoucherYear: null }]) {
+      request.mockReset();
+      request.mockResolvedValue({ VoucherFileConnection: { FileId: "file-2", VoucherSeries: "A", VoucherNumber: "12", VoucherYear: 3, ...other } } as never);
+      const res = await tool("fortnox_unlink_file_from_voucher")({ file_id: "file-2", voucher_series: "A", voucher_number: 12, voucher_year: 3 });
+      expect(res.content[0].text).toMatch(/Nothing was removed/);
+      expect(deletes()).toEqual([]);
+    }
+  });
+
+  it("removes nothing when the connection can't be read", async () => {
+    request.mockRejectedValue(new Error("Fortnox API error 404"));
+    const res = await tool("fortnox_unlink_file_from_voucher")({ file_id: "file-9", voucher_series: "A", voucher_number: 1, voucher_year: 3 });
+    expect(res.isError).toBe(true);
+    expect(deletes()).toEqual([]);
   });
 });

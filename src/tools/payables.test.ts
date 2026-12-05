@@ -1,6 +1,6 @@
 import { describe, it, expect } from "vitest";
 import {
-  buildSupplierInvoiceBody, summarizeInvoice, matchDuplicates, checkPayment, prepareRows, paymentAmounts, checkRowsCurrency, accountingMethodFor
+  buildSupplierInvoiceBody, summarizeInvoice, matchDuplicates, checkPayment, isCreditNote, prepareRows, paymentAmounts, checkRowsCurrency, accountingMethodFor
 } from "./payables.js";
 
 describe("buildSupplierInvoiceBody", () => {
@@ -108,13 +108,33 @@ describe("checkPayment", () => {
   it("refuses more than the balance and cancelled invoices", () => {
     expect(checkPayment({ Balance: 100 }, 125)).toMatch(/exceeds/);
     expect(checkPayment({ Balance: 100, Cancelled: true }, 50)).toMatch(/cancelled/);
-    expect(checkPayment({ Balance: -200 }, 50)).toMatch(/credit note/);
   });
   it("lets allow_overpayment lift only the balance checks", () => {
     expect(checkPayment({ Balance: 100 }, 125, true)).toBeNull();
     expect(checkPayment({ Balance: 0 }, 125, true)).toBeNull();
     expect(checkPayment({ Balance: 100, Cancelled: true }, 50, true)).toMatch(/cancelled/);
-    expect(checkPayment({ Balance: -200 }, 50, true)).toMatch(/credit note/);
+    expect(checkPayment({ Balance: -200 }, 500, true)).toBeNull();
+  });
+  it("treats a payment on a credit note as a refund up to the remaining credit", () => {
+    expect(isCreditNote({ Credit: true, Total: -200 })).toBe(true);
+    expect(isCreditNote({ Credit: "true" })).toBe(true);
+    expect(isCreditNote({ Total: -200 })).toBe(true);
+    expect(isCreditNote({ Credit: false, Total: -200 })).toBe(false);
+    expect(isCreditNote({ Total: 200 })).toBe(false);
+    const cn = { Credit: true, Total: -200 };
+    expect(checkPayment({ ...cn, Balance: -200 }, 200)).toBeNull();
+    expect(checkPayment({ ...cn, Balance: "-200" }, 50)).toBeNull();
+    expect(checkPayment({ ...cn, Balance: -200 }, 250)).toMatch(/Refund 250\.00 exceeds the credit note's remaining credit 200\.00/);
+    expect(checkPayment({ ...cn, Balance: 0 }, 50)).toMatch(/already fully refunded/);
+    expect(checkPayment({ ...cn, Balance: -200, Cancelled: true }, 50)).toMatch(/cancelled/);
+    expect(checkPayment({ ...cn, Balance: -200, Booked: false }, 50)).toMatch(/isn't booked yet/);
+  });
+  it("never treats an overpaid ordinary invoice as a credit note", () => {
+    const overpaid = { Credit: false, Total: 1000, Balance: -200 };
+    expect(isCreditNote(overpaid)).toBe(false);
+    expect(isCreditNote({ Total: 1000, Balance: -200 })).toBe(false);
+    expect(checkPayment(overpaid, 100)).toMatch(/already fully paid/);
+    expect(checkPayment({ Total: 1000, Balance: -200 }, 100)).toMatch(/already fully paid/);
   });
   it("refuses an unbooked invoice, even with allow_overpayment", () => {
     for (const Booked of [false, "false"] as const) {
@@ -129,9 +149,8 @@ describe("checkPayment", () => {
     expect(checkPayment({ Balance: 100, Booked: "true" }, 50)).toBeNull();
     expect(checkPayment({ Balance: 100 }, 50)).toBeNull();
   });
-  it("reports cancelled and credit notes before the booking state", () => {
+  it("reports a cancelled invoice before the booking state", () => {
     expect(checkPayment({ Balance: 100, Cancelled: true, Booked: false }, 50)).toMatch(/cancelled/);
-    expect(checkPayment({ Balance: -200, Booked: false }, 50)).toMatch(/credit note/);
   });
   it("lets an unbooked invoice through when the company is not on the accrual method", () => {
     expect(checkPayment({ Balance: 100, Booked: false }, 50, false, false)).toBeNull();

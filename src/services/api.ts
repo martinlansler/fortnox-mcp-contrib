@@ -135,6 +135,37 @@ export async function fortnoxUpload<T>(
 }
 
 /**
+ * An error from a Fortnox API response. The message is the same descriptive text as for any
+ * other error; status and retryAfterMs let a caller tell a transient failure (429, 5xx) from a
+ * permanent one. fortnoxRequest does not retry by itself.
+ */
+export class FortnoxApiError extends Error {
+  constructor(
+    message: string,
+    /** HTTP status of the response */
+    readonly status?: number,
+    /** Delay asked for by the response's Retry-After header, in ms, when it has one */
+    readonly retryAfterMs?: number
+  ) {
+    super(message);
+    this.name = "FortnoxApiError";
+  }
+}
+
+/**
+ * Parse a Retry-After header (a delay in seconds, or an HTTP date) into milliseconds.
+ * Returns undefined when the header is missing or unreadable.
+ */
+export function parseRetryAfter(value: unknown, now: number = Date.now()): number | undefined {
+  if (typeof value !== "string" && typeof value !== "number") return undefined;
+  const text = String(value).trim();
+  if (!text) return undefined;
+  if (/^\d+(\.\d+)?$/.test(text)) return Math.round(Number(text) * 1000);
+  const date = Date.parse(text);
+  return Number.isNaN(date) ? undefined : Math.max(0, date - now);
+}
+
+/**
  * Handle API errors with descriptive messages
  */
 export function handleApiError(error: unknown, context?: string): Error {
@@ -150,40 +181,44 @@ export function handleApiError(error: unknown, context?: string): Error {
       data?.message ||
       data?.error;
 
+    const headers = error.response?.headers as Record<string, unknown> | undefined;
+    const retryAfterMs = parseRetryAfter(headers?.["retry-after"]);
+    const apiError = (message: string) => new FortnoxApiError(message, status, retryAfterMs);
+
     switch (status) {
       case 400:
-        return new Error(
+        return apiError(
           `${prefix}Bad request: ${fortnoxError || "Invalid parameters"}. ` +
           `Check that all required fields are provided and values are valid.`
         );
       case 401:
-        return new Error(
+        return apiError(
           `${prefix}Authentication failed. The access token may be expired or invalid. ` +
           `Try refreshing authentication.`
         );
       case 403:
-        return new Error(
+        return apiError(
           `${prefix}Permission denied. Your API credentials don't have access to this resource. ` +
           `Check your Fortnox app scopes.`
         );
       case 404:
-        return new Error(
+        return apiError(
           `${prefix}Resource not found. The requested item does not exist or has been deleted.`
         );
       case 429:
-        return new Error(
+        return apiError(
           `${prefix}Rate limit exceeded. Fortnox allows 25 requests per 5 seconds. ` +
           `Please wait before retrying.`
         );
       case 500:
       case 502:
       case 503:
-        return new Error(
+        return apiError(
           `${prefix}Fortnox server error (${status}). The service may be temporarily unavailable. ` +
           `Please try again later.`
         );
       default:
-        return new Error(
+        return apiError(
           `${prefix}API error ${status}: ${fortnoxError || JSON.stringify(data)}`
         );
     }
