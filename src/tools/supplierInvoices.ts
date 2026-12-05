@@ -145,6 +145,65 @@ export function getSupplierInvoiceStatus(inv: FortnoxSupplierInvoiceListItem): s
   return "unpaid";
 }
 
+/** The invoice's currency code; Fortnox leaves it out on SEK invoices, so a missing one is SEK. */
+export function invoiceCurrency(inv: { Currency?: string }): string {
+  return (inv.Currency || "SEK").toUpperCase();
+}
+
+export interface CurrencyTotal {
+  currency: string;
+  count: number;
+  total_invoice_amount: number;
+  total_balance: number;
+}
+
+/**
+ * Totals of a group of invoices, one entry per currency (sorted by currency code). Amounts are in
+ * each invoice's own currency and are never converted or added across currencies.
+ */
+export function totalsByCurrency(invoices: FortnoxSupplierInvoiceListItem[]): CurrencyTotal[] {
+  const totals = new Map<string, CurrencyTotal>();
+  for (const inv of invoices) {
+    const currency = invoiceCurrency(inv);
+    const t = totals.get(currency) ?? { currency, count: 0, total_invoice_amount: 0, total_balance: 0 };
+    t.count++;
+    t.total_invoice_amount += inv.Total || 0;
+    t.total_balance += inv.Balance || 0;
+    totals.set(currency, t);
+  }
+  return Array.from(totals.values()).sort((a, b) => a.currency.localeCompare(b.currency));
+}
+
+/**
+ * The single currency of a group, or null when the group mixes currencies (or is empty).
+ * A group's single-number totals are only given when this is not null, or the group is empty.
+ */
+function singleCurrency(totals: CurrencyTotal[]): string | null {
+  return totals.length === 1 ? totals[0].currency : null;
+}
+
+/** A group's total balance as one number: 0 when empty, null when it mixes currencies. */
+function groupBalance(totals: CurrencyTotal[]): number | null {
+  if (totals.length === 0) return 0;
+  return totals.length === 1 ? totals[0].total_balance : null;
+}
+
+/** Group summary for the payables report: one currency's numbers, or per-currency totals only. */
+function groupSummary(items: FortnoxSupplierInvoiceListItem[]) {
+  const byCurrency = totalsByCurrency(items);
+  return {
+    count: items.length,
+    currency: singleCurrency(byCurrency),
+    total_balance: groupBalance(byCurrency),
+    by_currency: byCurrency.map(({ currency, count, total_balance }) => ({ currency, count, total_balance }))
+  };
+}
+
+/** Order invoices by currency code, then by balance (largest first) within a currency. */
+function byCurrencyThenBalance(a: FortnoxSupplierInvoiceListItem, b: FortnoxSupplierInvoiceListItem): number {
+  return invoiceCurrency(a).localeCompare(invoiceCurrency(b)) || (b.Balance || 0) - (a.Balance || 0);
+}
+
 /**
  * Register all supplier invoice-related tools
  */
@@ -535,7 +594,7 @@ Answers questions like:
 - "Which supplier invoices over 10,000 SEK are unpaid?"
 
 Args:
-  - min_amount (number): Only include invoices >= this amount
+  - min_amount (number): Only include invoices with balance >= this amount, in each invoice's own currency
   - supplier_number (string): Filter by specific supplier
   - group_by ('supplier' | 'age_bucket' | 'both'): How to group report (default: both)
   - include_details (boolean): Include individual invoice list (default: true)
@@ -543,6 +602,13 @@ Args:
 
 Returns:
   Aging report with summary, breakdowns by supplier and age bucket.
+
+Currencies:
+  Amounts are in each invoice's own currency (an invoice without a currency is SEK) and are never
+  converted or added across currencies. Every total comes per currency in by_currency. The single
+  totals (summary.total_payable_balance, total_invoice_amount and each group's total_balance) are
+  given, with their currency, only when the invoices in that group share one currency; otherwise
+  they are null.
 
 Age Buckets:
   - not_due: Due date is in the future
@@ -581,14 +647,18 @@ Examples:
 
         let invoices = result.items.map(normalizeInvoice);
 
-        // Apply min_amount filter
+        // Apply min_amount filter (in each invoice's own currency)
         if (params.min_amount !== undefined) {
           invoices = invoices.filter(inv => (inv.Balance || 0) >= params.min_amount!);
         }
 
-        // Calculate overall summary
-        const totalPayable = invoices.reduce((sum, inv) => sum + (inv.Balance || 0), 0);
-        const totalInvoiceAmount = invoices.reduce((sum, inv) => sum + (inv.Total || 0), 0);
+        // Overall totals, per currency. Amounts in different currencies are never added together:
+        // the single-number totals are only given when every invoice has the same currency.
+        const currencyTotals = totalsByCurrency(invoices);
+        const mixedCurrencies = currencyTotals.length > 1;
+        const reportCurrency = singleCurrency(currencyTotals);
+        const totalPayable = mixedCurrencies ? null : (currencyTotals[0]?.total_balance ?? 0);
+        const totalInvoiceAmount = mixedCurrencies ? null : (currencyTotals[0]?.total_invoice_amount ?? 0);
 
         // Group by age bucket
         const byAgeBucket = new Map<AgeBucket, FortnoxSupplierInvoiceListItem[]>();
@@ -614,13 +684,32 @@ Examples:
           bySupplier.get(key)!.push(inv);
         }
 
+        // Suppliers ordered by currency, then by balance; a supplier with several currencies last.
+        const supplierGroups = Array.from(bySupplier.entries())
+          .map(([supplier, items]) => ({ supplier, ...groupSummary(items) }))
+          .sort((a, b) => {
+            if (a.currency === null || b.currency === null) {
+              return (a.currency === null ? 1 : 0) - (b.currency === null ? 1 : 0);
+            }
+            return a.currency.localeCompare(b.currency) || (b.total_balance ?? 0) - (a.total_balance ?? 0);
+          });
+
+        const sortedInvoices = [...invoices].sort(byCurrencyThenBalance);
+
         // Build output
         const output: Record<string, unknown> = {
           summary: {
             total_invoices: invoices.length,
+            currency: reportCurrency,
             total_invoice_amount: totalInvoiceAmount,
             total_payable_balance: totalPayable,
-            unique_suppliers: bySupplier.size
+            by_currency: currencyTotals,
+            unique_suppliers: bySupplier.size,
+            ...(mixedCurrencies ? {
+              totals_note: "The invoices are in more than one currency, so total_invoice_amount and " +
+                "total_payable_balance are null. See by_currency: amounts are in each invoice's own " +
+                "currency and are not converted or added across currencies."
+            } : {})
           },
           truncated: result.truncated,
           truncation_reason: result.truncationReason
@@ -628,40 +717,29 @@ Examples:
 
         // Add groupings based on params
         if (params.group_by === "age_bucket" || params.group_by === "both") {
-          output.by_age_bucket = ageBucketOrder.map(bucket => {
-            const items = byAgeBucket.get(bucket)!;
-            return {
-              bucket,
-              count: items.length,
-              total_balance: items.reduce((sum, inv) => sum + (inv.Balance || 0), 0)
-            };
-          });
+          output.by_age_bucket = ageBucketOrder.map(bucket => ({
+            bucket,
+            ...groupSummary(byAgeBucket.get(bucket)!)
+          }));
         }
 
         if (params.group_by === "supplier" || params.group_by === "both") {
-          output.by_supplier = Array.from(bySupplier.entries())
-            .map(([supplier, items]) => ({
-              supplier,
-              count: items.length,
-              total_balance: items.reduce((sum, inv) => sum + (inv.Balance || 0), 0)
-            }))
-            .sort((a, b) => b.total_balance - a.total_balance);
+          output.by_supplier = supplierGroups;
         }
 
         if (params.include_details) {
-          output.invoices = invoices
-            .sort((a, b) => (b.Balance || 0) - (a.Balance || 0))
-            .map(inv => ({
-              given_number: inv.GivenNumber,
-              supplier_number: inv.SupplierNumber,
-              supplier_name: inv.SupplierName || null,
-              invoice_number: inv.InvoiceNumber || null,
-              invoice_date: inv.InvoiceDate || null,
-              due_date: inv.DueDate || null,
-              total: inv.Total || 0,
-              balance: inv.Balance || 0,
-              age_bucket: getAgeBucket(inv.DueDate)
-            }));
+          output.invoices = sortedInvoices.map(inv => ({
+            given_number: inv.GivenNumber,
+            supplier_number: inv.SupplierNumber,
+            supplier_name: inv.SupplierName || null,
+            invoice_number: inv.InvoiceNumber || null,
+            invoice_date: inv.InvoiceDate || null,
+            due_date: inv.DueDate || null,
+            currency: invoiceCurrency(inv),
+            total: inv.Total || 0,
+            balance: inv.Balance || 0,
+            age_bucket: getAgeBucket(inv.DueDate)
+          }));
         }
 
         // Format output
@@ -679,13 +757,30 @@ Examples:
             lines.push("");
           }
 
+          if (mixedCurrencies) {
+            lines.push(
+              `**Note**: The invoices are in ${currencyTotals.length} currencies ` +
+              `(${currencyTotals.map(t => t.currency).join(", ")}). Amounts are shown per currency ` +
+              `and are not converted or added together.`
+            );
+            lines.push("");
+          }
+
           lines.push("## Summary");
           lines.push("");
           lines.push(`| Metric | Value |`);
           lines.push(`|--------|-------|`);
           lines.push(`| Unpaid Invoices | ${invoices.length} |`);
-          lines.push(`| Total Invoice Amount | ${formatMoney(totalInvoiceAmount)} |`);
-          lines.push(`| **Total Payable** | **${formatMoney(totalPayable)}** |`);
+          if (!mixedCurrencies) {
+            const currency = reportCurrency ?? "SEK";
+            lines.push(`| Total Invoice Amount | ${formatMoney(totalInvoiceAmount!, currency)} |`);
+            lines.push(`| **Total Payable** | **${formatMoney(totalPayable!, currency)}** |`);
+          } else {
+            for (const t of currencyTotals) {
+              lines.push(`| Total Invoice Amount (${t.currency}) | ${formatMoney(t.total_invoice_amount, t.currency)} |`);
+              lines.push(`| **Total Payable (${t.currency})** | **${formatMoney(t.total_balance, t.currency)}** |`);
+            }
+          }
           lines.push(`| Unique Suppliers | ${bySupplier.size} |`);
 
           if (params.group_by === "age_bucket" || params.group_by === "both") {
@@ -696,10 +791,9 @@ Examples:
             lines.push("|------------|-------|---------|");
 
             for (const bucket of ageBucketOrder) {
-              const items = byAgeBucket.get(bucket)!;
-              const balance = items.reduce((sum, inv) => sum + (inv.Balance || 0), 0);
-              if (items.length > 0) {
-                lines.push(`| ${bucket} | ${items.length} | ${formatMoney(balance)} |`);
+              // One row per currency in the bucket.
+              for (const t of totalsByCurrency(byAgeBucket.get(bucket)!)) {
+                lines.push(`| ${bucket} | ${t.count} | ${formatMoney(t.total_balance, t.currency)} |`);
               }
             }
           }
@@ -711,17 +805,11 @@ Examples:
             lines.push("| Supplier | Invoices | Balance |");
             lines.push("|----------|----------|---------|");
 
-            const supplierEntries = Array.from(bySupplier.entries())
-              .map(([supplier, items]) => ({
-                supplier,
-                count: items.length,
-                balance: items.reduce((sum, inv) => sum + (inv.Balance || 0), 0)
-              }))
-              .sort((a, b) => b.balance - a.balance)
-              .slice(0, 20); // Limit to top 20 in markdown
-
-            for (const entry of supplierEntries) {
-              lines.push(`| ${entry.supplier} | ${entry.count} | ${formatMoney(entry.balance)} |`);
+            // One row per supplier and currency.
+            for (const entry of supplierGroups.slice(0, 20)) { // Limit to top 20 in markdown
+              for (const t of entry.by_currency) {
+                lines.push(`| ${entry.supplier} | ${t.count} | ${formatMoney(t.total_balance, t.currency)} |`);
+              }
             }
 
             if (bySupplier.size > 20) {
@@ -736,9 +824,7 @@ Examples:
             lines.push("| Invoice | Supplier | Due Date | Balance | Age |");
             lines.push("|---------|----------|----------|---------|-----|");
 
-            const displayInvoices = invoices
-              .sort((a, b) => (b.Balance || 0) - (a.Balance || 0))
-              .slice(0, 50); // Limit to top 50 in markdown
+            const displayInvoices = sortedInvoices.slice(0, 50); // Limit to top 50 in markdown
 
             for (const inv of displayInvoices) {
               const bucket = getAgeBucket(inv.DueDate);
@@ -746,7 +832,7 @@ Examples:
                 `| #${inv.GivenNumber} ` +
                 `| ${inv.SupplierName || inv.SupplierNumber} ` +
                 `| ${inv.DueDate || "-"} ` +
-                `| ${formatMoney(inv.Balance)} ` +
+                `| ${formatMoney(inv.Balance, invoiceCurrency(inv))} ` +
                 `| ${bucket} |`
               );
             }
