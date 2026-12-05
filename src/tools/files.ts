@@ -12,6 +12,8 @@ import { buildToolResponse, buildErrorResponse } from "../services/formatters.js
 
 const WRITE = { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true };
 const READ = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true };
+// Removing a file connection: the link goes, repeating it changes nothing more.
+const DESTRUCTIVE = { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: true };
 
 function json(output: unknown) {
   return buildToolResponse(JSON.stringify(output, null, 2), output as Record<string, unknown>);
@@ -70,6 +72,19 @@ const LinkVoucherSchema = z.object({
   voucher_number: z.number().int().min(1),
   voucher_year: z.number().int().min(1).describe("Fortnox financial year ID (see fortnox_list_financial_years)")
 }).strict();
+
+const UnlinkSupplierInvoiceSchema = z.object({
+  file_id: z.string().min(1).describe("Id of the linked file (from fortnox_list_file_connections)"),
+  given_number: z.string().min(1).describe("Supplier invoice löpnummer (GivenNumber) the file is linked to; checked before anything is removed")
+}).strict();
+
+const UnlinkVoucherSchema = z.object({
+  file_id: z.string().min(1).describe("Id of the linked file (from fortnox_list_file_connections)"),
+  voucher_series: z.string().min(1).max(2),
+  voucher_number: z.number().int().min(1),
+  voucher_year: z.number().int().min(1).describe("Fortnox financial year ID (see fortnox_list_financial_years)")
+}).strict()
+  .describe("The voucher the file is linked to; checked before anything is removed");
 
 const FileConnectionsSchema = z.object({
   given_number: z.string().min(1).optional().describe("Only connections for this supplier invoice"),
@@ -352,7 +367,7 @@ Uploading alone books nothing.`,
   server.registerTool("fortnox_link_file_to_supplier_invoice", {
     title: "Link File to Supplier Invoice",
     description: `Attach an uploaded file to a supplier invoice as its supporting document. Fortnox then shows it on
-the invoice and on its booking and payment vouchers. Reversible: the connection can be removed in Fortnox.`,
+the invoice and on its booking and payment vouchers. Reversible: fortnox_unlink_file_from_supplier_invoice removes the connection.`,
     inputSchema: LinkSupplierInvoiceSchema,
     annotations: WRITE
   }, async ({ file_id, given_number }) => {
@@ -367,7 +382,7 @@ the invoice and on its booking and payment vouchers. Reversible: the connection 
 
   server.registerTool("fortnox_link_file_to_voucher", {
     title: "Link File to Voucher",
-    description: "Attach an uploaded file to a voucher (e.g. a manual voucher for a bank fee) as its supporting document.",
+    description: "Attach an uploaded file to a voucher (e.g. a manual voucher for a bank fee) as its supporting document. Reversible: fortnox_unlink_file_from_voucher removes the connection.",
     inputSchema: LinkVoucherSchema,
     annotations: WRITE
   }, async ({ file_id, voucher_series, voucher_number, voucher_year }) => {
@@ -379,6 +394,53 @@ the invoice and on its booking and payment vouchers. Reversible: the connection 
         { financialyear: voucher_year });
       const c = res.VoucherFileConnection;
       return json({ success: true, file_id: c.FileId, voucher: `${c.VoucherSeries}${c.VoucherNumber}`, voucher_year: c.VoucherYear });
+    } catch (e) { return buildErrorResponse(e); }
+  });
+
+  server.registerTool("fortnox_unlink_file_from_supplier_invoice", {
+    title: "Unlink File from Supplier Invoice",
+    description: `Remove the link between a file and a supplier invoice, e.g. when the wrong file was attached.
+Only the connection is removed: the file itself stays in Fortnox, and the invoice and its vouchers
+are not changed. The tool first checks that file_id is linked to given_number and refuses otherwise,
+since Fortnox identifies the connection by the file id alone. Link a file again with
+fortnox_link_file_to_supplier_invoice.`,
+    inputSchema: UnlinkSupplierInvoiceSchema,
+    annotations: DESTRUCTIVE
+  }, async ({ file_id, given_number }) => {
+    try {
+      const endpoint = `/3/supplierinvoicefileconnections/${enc(file_id)}`;
+      const c = (await fortnoxRequest<{ SupplierInvoiceFileConnection?: { FileId?: string; Name?: string; SupplierInvoiceNumber?: string } }>(
+        endpoint)).SupplierInvoiceFileConnection;
+      if (!c || String(c.SupplierInvoiceNumber) !== given_number) {
+        throw new Error(`File ${file_id} is linked to supplier invoice ${c?.SupplierInvoiceNumber ?? "(unknown)"}, not ${given_number}. Nothing was removed.`);
+      }
+      await fortnoxRequest(endpoint, "DELETE");
+      return json({ success: true, unlinked: true, file_id, name: c.Name ?? null, given_number, file_deleted: false });
+    } catch (e) { return buildErrorResponse(e); }
+  });
+
+  server.registerTool("fortnox_unlink_file_from_voucher", {
+    title: "Unlink File from Voucher",
+    description: `Remove the link between a file and a voucher, e.g. when the wrong file was attached.
+Only the connection is removed: the file itself stays in Fortnox, and the voucher is not changed.
+The tool first checks that file_id is linked to that voucher and refuses otherwise, since Fortnox
+identifies the connection by the file id alone. Link a file again with fortnox_link_file_to_voucher.`,
+    inputSchema: UnlinkVoucherSchema,
+    annotations: DESTRUCTIVE
+  }, async ({ file_id, voucher_series, voucher_number, voucher_year }) => {
+    try {
+      const endpoint = `/3/voucherfileconnections/${enc(file_id)}`;
+      const c = (await fortnoxRequest<{ VoucherFileConnection?: { FileId?: string; VoucherSeries?: string; VoucherNumber?: string | number; VoucherYear?: number } }>(
+        endpoint)).VoucherFileConnection;
+      const wanted = `${voucher_series}${voucher_number}`;
+      const matches = !!c && c.VoucherSeries === voucher_series && Number(c.VoucherNumber) === voucher_number &&
+        (c.VoucherYear === undefined || c.VoucherYear === null || Number(c.VoucherYear) === voucher_year);
+      if (!matches) {
+        const actual = c ? `voucher ${c.VoucherSeries ?? "?"}${c.VoucherNumber ?? "?"} (year ${c.VoucherYear ?? "?"})` : "(unknown)";
+        throw new Error(`File ${file_id} is linked to ${actual}, not voucher ${wanted} (year ${voucher_year}). Nothing was removed.`);
+      }
+      await fortnoxRequest(endpoint, "DELETE");
+      return json({ success: true, unlinked: true, file_id, voucher: wanted, voucher_year, file_deleted: false });
     } catch (e) { return buildErrorResponse(e); }
   });
 

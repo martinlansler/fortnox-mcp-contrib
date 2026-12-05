@@ -145,6 +145,8 @@ with, so create a new one after enabling them.
 - `fortnox_list_inbox` - List inbox files and folders
 - `fortnox_link_file_to_supplier_invoice` - Attach a file to a supplier invoice
 - `fortnox_link_file_to_voucher` - Attach a file to a voucher
+- `fortnox_unlink_file_from_supplier_invoice` - Remove a file's link to a supplier invoice (the file stays in Fortnox)
+- `fortnox_unlink_file_from_voucher` - Remove a file's link to a voucher (the file stays in Fortnox)
 - `fortnox_list_file_connections` - Show which files are linked to which supplier invoices and vouchers
 
 In local mode, uploads read the file from disk: give a path (Windows paths are mapped to WSL), or just
