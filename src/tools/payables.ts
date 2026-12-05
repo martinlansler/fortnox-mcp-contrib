@@ -472,22 +472,62 @@ function summarizePayment(p: PaymentApi) {
 
 const enc = encodeURIComponent;
 
+/** Pause before retrying a payment-detail call when the response gives no Retry-After. */
+export const DETAIL_RETRY_DELAY_MS = 1000;
+/** Longest Retry-After honoured before the single retry; a longer one is cut to this. */
+export const DETAIL_RETRY_MAX_DELAY_MS = 10000;
+
+/**
+ * Whether a failed call is worth one more try: a rate limit (429) or a Fortnox server error (5xx).
+ * fortnoxRequest does not retry by itself; its errors carry the HTTP status (FortnoxApiError).
+ * Client errors such as 401 or 404, and errors without a status, are not retried.
+ */
+export function isTransientError(e: unknown): boolean {
+  const status = (e as { status?: unknown } | null)?.status;
+  return typeof status === "number" && (status === 429 || (status >= 500 && status <= 599));
+}
+
+/** How long to wait before the retry: the response's Retry-After when given (capped), else a short pause. */
+export function retryDelayMs(e: unknown): number {
+  const ms = (e as { retryAfterMs?: unknown } | null)?.retryAfterMs;
+  return typeof ms === "number" && Number.isFinite(ms) && ms >= 0
+    ? Math.min(ms, DETAIL_RETRY_MAX_DELAY_MS)
+    : DETAIL_RETRY_DELAY_MS;
+}
+
+const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
 /**
  * Each payment summarised from GET /3/supplierinvoicepayments/{Number}, which (unlike the list
  * endpoint) returns ModeOfPayment, Information, the voucher and AmountCurrency. Fetched one at a time through
- * the rate-limited fortnoxRequest. A payment whose details cannot be fetched keeps its list
+ * the rate-limited fortnoxRequest. A call that fails with 429 or 5xx is retried once, after the
+ * response's Retry-After or a short pause. A payment whose details still cannot be fetched keeps its list
  * fields and says why in detail_error.
  */
-export async function paymentDetails(items: PaymentApi[]): Promise<Array<ReturnType<typeof summarizePayment> & { detail_error?: string }>> {
+export async function paymentDetails(
+  items: PaymentApi[],
+  wait: (ms: number) => Promise<void> = sleep
+): Promise<Array<ReturnType<typeof summarizePayment> & { detail_error?: string }>> {
   const out: Array<ReturnType<typeof summarizePayment> & { detail_error?: string }> = [];
   for (const item of items) {
+    const get = () => fortnoxRequest<{ SupplierInvoicePayment?: PaymentApi }>(
+      `/3/supplierinvoicepayments/${enc(String(item.Number))}`);
+    let retried = false;
     try {
-      const res = await fortnoxRequest<{ SupplierInvoicePayment?: PaymentApi }>(
-        `/3/supplierinvoicepayments/${enc(String(item.Number))}`);
+      let res: { SupplierInvoicePayment?: PaymentApi };
+      try {
+        res = await get();
+      } catch (e) {
+        if (!isTransientError(e)) throw e;
+        await wait(retryDelayMs(e));
+        retried = true;
+        res = await get();
+      }
       if (!res?.SupplierInvoicePayment) throw new Error("Fortnox returned no SupplierInvoicePayment");
       out.push(summarizePayment({ ...item, ...res.SupplierInvoicePayment }));
     } catch (e) {
-      out.push({ ...summarizePayment(item), detail_error: e instanceof Error ? e.message : String(e) });
+      const message = e instanceof Error ? e.message : String(e);
+      out.push({ ...summarizePayment(item), detail_error: retried ? `${message} (after one retry)` : message });
     }
   }
   return out;
@@ -654,7 +694,8 @@ With given_number, each payment is fetched in full, so mode_of_payment, informat
 voucher_year and the amount in the invoice currency are filled in. Without given_number, Fortnox's
 list endpoint does not return those fields: mode_of_payment, information, voucher and voucher_year
 are null, and amount is null for foreign-currency payments - give given_number to see them.
-If a payment's details cannot be fetched, it keeps the list fields (those fields null) and carries
+A detail call that hits the rate limit (429) or a Fortnox server error (5xx) is retried once.
+If a payment's details still cannot be fetched, it keeps the list fields (those fields null) and carries
 detail_error with the reason, so a null there does not mean "none".`,
     inputSchema: z.object({ given_number: z.string().min(1).optional() }).strict(),
     annotations: READ

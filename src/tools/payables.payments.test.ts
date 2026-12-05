@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 
 vi.mock("../services/api.js", () => ({
   fortnoxRequest: vi.fn(),
@@ -6,7 +6,7 @@ vi.mock("../services/api.js", () => ({
 }));
 
 import { fetchAllPages, fortnoxRequest } from "../services/api.js";
-import { registerPayablesTools } from "./payables.js";
+import { registerPayablesTools, paymentDetails, isTransientError, retryDelayMs } from "./payables.js";
 
 const request = vi.mocked(fortnoxRequest);
 const pages = vi.mocked(fetchAllPages);
@@ -133,6 +133,104 @@ describe("fortnox_list_supplier_invoice_payments", () => {
     expect(out.payments).toHaveLength(2);
     expect(out.payments[0]).toMatchObject({ payment_number: 1, amount: 1000, mode_of_payment: null, voucher: null });
     expect(out.payments[0].detail_error).toBeUndefined();
+  });
+});
+
+// Errors as fortnoxRequest throws them (FortnoxApiError): the message plus the HTTP status.
+const apiError = (status: number, retryAfterMs?: number) =>
+  Object.assign(new Error(`Fortnox API error ${status}`), { status, retryAfterMs });
+
+describe("payment detail retries", () => {
+  const waits: number[] = [];
+  const wait = async (ms: number) => { waits.push(ms); };
+  const endpoints = () => request.mock.calls.map((c) => c[0]);
+
+  beforeEach(() => { waits.length = 0; });
+
+  it("classifies 429 and 5xx as transient, other errors not", () => {
+    expect(isTransientError(apiError(429))).toBe(true);
+    expect(isTransientError(apiError(500))).toBe(true);
+    expect(isTransientError(apiError(503))).toBe(true);
+    expect(isTransientError(apiError(400))).toBe(false);
+    expect(isTransientError(apiError(401))).toBe(false);
+    expect(isTransientError(apiError(404))).toBe(false);
+    expect(isTransientError(new Error("Fortnox API error 500"))).toBe(false);
+    expect(isTransientError(undefined)).toBe(false);
+  });
+
+  it("waits Retry-After when given (capped), else a short default", () => {
+    expect(retryDelayMs(apiError(429, 2000))).toBe(2000);
+    expect(retryDelayMs(apiError(429, 0))).toBe(0);
+    expect(retryDelayMs(apiError(429, 600000))).toBe(10000);
+    expect(retryDelayMs(apiError(503))).toBe(1000);
+  });
+
+  it("retries a rate-limited detail call once, after Retry-After", async () => {
+    request.mockRejectedValueOnce(apiError(429, 2000)).mockResolvedValueOnce(detail(1) as never);
+
+    const out = await paymentDetails([listItem(1)] as never, wait);
+
+    expect(endpoints()).toEqual(["/3/supplierinvoicepayments/1", "/3/supplierinvoicepayments/1"]);
+    expect(waits).toEqual([2000]);
+    expect(out[0]).toMatchObject({ payment_number: 1, mode_of_payment: "BG", voucher: "E41" });
+    expect(out[0].detail_error).toBeUndefined();
+  });
+
+  it("retries a server error once, after the default pause", async () => {
+    request.mockRejectedValueOnce(apiError(502)).mockResolvedValueOnce(detail(1) as never);
+
+    const out = await paymentDetails([listItem(1)] as never, wait);
+
+    expect(request).toHaveBeenCalledTimes(2);
+    expect(waits).toEqual([1000]);
+    expect(out[0].detail_error).toBeUndefined();
+  });
+
+  it("reports detail_error when the retry fails too, and goes on with the next payment", async () => {
+    request
+      .mockRejectedValueOnce(apiError(429))
+      .mockRejectedValueOnce(apiError(429))
+      .mockResolvedValueOnce(detail(2) as never);
+
+    const out = await paymentDetails([listItem(1), listItem(2)] as never, wait);
+
+    expect(endpoints()).toEqual([
+      "/3/supplierinvoicepayments/1", "/3/supplierinvoicepayments/1", "/3/supplierinvoicepayments/2"
+    ]);
+    expect(waits).toEqual([1000]);
+    expect(out[0]).toMatchObject({ payment_number: 1, amount_sek: 1000, voucher: null,
+      detail_error: "Fortnox API error 429 (after one retry)" });
+    expect(out[1]).toMatchObject({ payment_number: 2, voucher: "E42" });
+  });
+
+  it("does not retry client errors such as 401 and 404", async () => {
+    request.mockRejectedValueOnce(apiError(401)).mockRejectedValueOnce(apiError(404));
+
+    const out = await paymentDetails([listItem(1), listItem(2)] as never, wait);
+
+    expect(request).toHaveBeenCalledTimes(2);
+    expect(waits).toEqual([]);
+    expect(out.map((p) => p.detail_error)).toEqual(["Fortnox API error 401", "Fortnox API error 404"]);
+  });
+
+  describe("through the tool, with the real pause", () => {
+    beforeEach(() => { vi.useFakeTimers(); });
+    afterEach(() => { vi.useRealTimers(); });
+
+    it("waits before the retry and then fills in the details", async () => {
+      pages.mockResolvedValue({ items: [listItem(1)], total: 1, truncated: false } as never);
+      request.mockRejectedValueOnce(apiError(503)).mockResolvedValueOnce(detail(1) as never);
+
+      const pending = call({ given_number: "7" });
+      await vi.advanceTimersByTimeAsync(999);
+      expect(request).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(1);
+      const out = await pending;
+
+      expect(request).toHaveBeenCalledTimes(2);
+      expect(out.payments[0]).toMatchObject({ payment_number: 1, mode_of_payment: "BG" });
+      expect(out.payments[0].detail_error).toBeUndefined();
+    });
   });
 });
 
