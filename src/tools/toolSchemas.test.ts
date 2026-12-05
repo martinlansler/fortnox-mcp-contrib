@@ -38,7 +38,7 @@ async function serverWithAllTools() {
 }
 
 describe("listed tool input schemas", () => {
-  it("lists every argument a tool's zod schema declares", async () => {
+  it("lists exactly the arguments each tool's zod schema declares", async () => {
     const { server, zodSchemas } = await serverWithAllTools();
     const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
     await server.connect(serverTransport);
@@ -52,7 +52,7 @@ describe("listed tool input schemas", () => {
     const broken = tools.flatMap((tool) => {
       const fields = zodFieldNames(zodSchemas.get(tool.name));
       const listed = Object.keys(tool.inputSchema.properties ?? {});
-      return fields.length > 0 && listed.length === 0 ? [tool.name] : [];
+      return [...fields].sort().join() === [...listed].sort().join() ? [] : [tool.name];
     });
     expect(broken).toEqual([]);
 
