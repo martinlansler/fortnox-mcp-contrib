@@ -116,15 +116,25 @@ describe("checkPayment", () => {
     expect(checkPayment({ Balance: -200 }, 500, true)).toBeNull();
   });
   it("treats a payment on a credit note as a refund up to the remaining credit", () => {
-    expect(isCreditNote({ Balance: "-200.00" })).toBe(true);
-    expect(isCreditNote({ Balance: 0, Total: -200 })).toBe(true);
-    expect(isCreditNote({ Balance: 0, Total: 200 })).toBe(false);
-    expect(checkPayment({ Balance: -200 }, 200)).toBeNull();
-    expect(checkPayment({ Balance: "-200" }, 50)).toBeNull();
-    expect(checkPayment({ Balance: -200 }, 250)).toMatch(/Refund 250\.00 exceeds the credit note's remaining credit 200\.00/);
-    expect(checkPayment({ Balance: 0, Total: -200 }, 50)).toMatch(/already fully refunded/);
-    expect(checkPayment({ Balance: -200, Cancelled: true }, 50)).toMatch(/cancelled/);
-    expect(checkPayment({ Balance: -200, Booked: false }, 50)).toMatch(/isn't booked yet/);
+    expect(isCreditNote({ Credit: true, Total: -200 })).toBe(true);
+    expect(isCreditNote({ Credit: "true" })).toBe(true);
+    expect(isCreditNote({ Total: -200 })).toBe(true);
+    expect(isCreditNote({ Credit: false, Total: -200 })).toBe(false);
+    expect(isCreditNote({ Total: 200 })).toBe(false);
+    const cn = { Credit: true, Total: -200 };
+    expect(checkPayment({ ...cn, Balance: -200 }, 200)).toBeNull();
+    expect(checkPayment({ ...cn, Balance: "-200" }, 50)).toBeNull();
+    expect(checkPayment({ ...cn, Balance: -200 }, 250)).toMatch(/Refund 250\.00 exceeds the credit note's remaining credit 200\.00/);
+    expect(checkPayment({ ...cn, Balance: 0 }, 50)).toMatch(/already fully refunded/);
+    expect(checkPayment({ ...cn, Balance: -200, Cancelled: true }, 50)).toMatch(/cancelled/);
+    expect(checkPayment({ ...cn, Balance: -200, Booked: false }, 50)).toMatch(/isn't booked yet/);
+  });
+  it("never treats an overpaid ordinary invoice as a credit note", () => {
+    const overpaid = { Credit: false, Total: 1000, Balance: -200 };
+    expect(isCreditNote(overpaid)).toBe(false);
+    expect(isCreditNote({ Total: 1000, Balance: -200 })).toBe(false);
+    expect(checkPayment(overpaid, 100)).toMatch(/already fully paid/);
+    expect(checkPayment({ Total: 1000, Balance: -200 }, 100)).toMatch(/already fully paid/);
   });
   it("refuses an unbooked invoice, even with allow_overpayment", () => {
     for (const Booked of [false, "false"] as const) {

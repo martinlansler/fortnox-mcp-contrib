@@ -81,7 +81,7 @@ const GivenNumberSchema = z.object({
 
 const CreatePaymentSchema = z.object({
   given_number: z.string().min(1).describe("Supplier invoice löpnummer (GivenNumber) being paid"),
-  amount: z.number().positive().describe("Amount paid, in the invoice currency (e.g. USD for a USD invoice), always positive. On a credit note (negative balance) it is the refund the supplier paid back; the tool registers it as a negative payment."),
+  amount: z.number().positive().describe("Amount paid, in the invoice currency (e.g. USD for a USD invoice), always positive. On a credit note it is the refund the supplier paid back; the tool registers it as a negative payment."),
   amount_sek: z.number().positive().optional()
     .describe("For a foreign-currency invoice: what the payment (or refund) came to in SEK (the bank's amount), always positive. Omit to use the invoice's currency rate; Fortnox books any difference as exchange gain/loss."),
   payment_date: date().describe("Payment date"),
@@ -314,20 +314,24 @@ async function findDuplicateInvoices(supplierNumber: string, invoiceNumber: stri
 const isUnbooked = (inv: { Booked?: boolean | string }) => inv.Booked === false || inv.Booked === "false";
 
 /**
+ * Whether this supplier invoice is a credit note, from Fortnox's Credit flag, or from a negative
+ * Total when the flag is missing. Never from the balance: an overpaid ordinary invoice also has a
+ * negative balance, and a payment on it must not be turned into a refund.
+ * A payment on a credit note is the refund the supplier pays back.
+ */
+export function isCreditNote(inv: { Credit?: boolean | string; Total?: string | number }): boolean {
+  if (inv.Credit === true || inv.Credit === "true") return true;
+  if (inv.Credit === false || inv.Credit === "false") return false;
+  return Number(inv.Total ?? 0) < -0.005;
+}
+
+/**
  * Why a payment of `amount` must not be registered on this invoice, or null when it may.
  * `refuseUnbooked` is for accrual-method companies, where Fortnox only takes payments on
  * booked invoices; under the cash method an invoice is booked together with its payment.
  */
-/**
- * Whether this supplier invoice is a credit note: a negative balance, or a negative total once
- * it has been settled. A payment on it is the refund the supplier pays back.
- */
-export function isCreditNote(inv: { Balance?: string | number; Total?: string | number }): boolean {
-  return Number(inv.Balance ?? 0) < -0.005 || Number(inv.Total ?? 0) < -0.005;
-}
-
 export function checkPayment(
-  inv: { Balance?: string | number; Total?: string | number; Cancelled?: boolean | string; Booked?: boolean | string },
+  inv: { Balance?: string | number; Total?: string | number; Credit?: boolean | string; Cancelled?: boolean | string; Booked?: boolean | string },
   amount: number,
   allowOverpayment = false,
   refuseUnbooked = true
@@ -389,7 +393,7 @@ async function usesAccrualMethod(date: string | undefined): Promise<boolean> {
 }
 
 type PaymentInvoiceApi = {
-  Balance?: string | number; Total?: string | number; Cancelled?: boolean | string; Booked?: boolean | string; InvoiceDate?: string;
+  Balance?: string | number; Total?: string | number; Credit?: boolean | string; Cancelled?: boolean | string; Booked?: boolean | string; InvoiceDate?: string;
   Currency?: string; CurrencyRate?: string | number; CurrencyUnit?: string | number;
 };
 
@@ -654,7 +658,7 @@ is booked with its payment. The payment itself is created UNBOOKED; book it with
 The mode of payment decides the credit account (e.g. a bank account such as 1930).
 amount is in the invoice currency. For a foreign-currency invoice also give amount_sek (what the bank
 charged); without it the invoice's own rate is used.
-Credit notes (a supplier invoice with a negative balance): register the refund the supplier paid back
+Credit notes (a supplier invoice Fortnox marks as Credit): register the refund the supplier paid back
 the same way, with amount (and amount_sek) as positive numbers. The tool sends it to Fortnox as a
 negative payment, and refuses a refund larger than the remaining credit unless allow_overpayment.
 Offsetting a credit note against another invoice (kvittning) is not supported. Note: negative

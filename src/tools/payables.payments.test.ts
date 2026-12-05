@@ -325,7 +325,7 @@ describe("fortnox_create_supplier_invoice_payment on an unbooked invoice", () =>
 
 describe("fortnox_create_supplier_invoice_payment on a credit note (refund)", () => {
   const creditNote = (extra: Record<string, unknown> = {}) =>
-    ({ SupplierInvoice: { Balance: -200, Total: -200, Booked: true, Currency: "SEK", InvoiceDate: "2026-03-01", ...extra } });
+    ({ SupplierInvoice: { Credit: true, Balance: -200, Total: -200, Booked: true, Currency: "SEK", InvoiceDate: "2026-03-01", ...extra } });
   const posted = () => request.mock.calls.filter((c) => c[1] === "POST").map((c) => (c[2] as { SupplierInvoicePayment: Record<string, unknown> }).SupplierInvoicePayment);
 
   const mockFortnox = (inv: unknown) => request.mockImplementation(async (endpoint: string, verb?: string) => {
@@ -365,6 +365,16 @@ describe("fortnox_create_supplier_invoice_payment on a credit note (refund)", ()
     mockFortnox({ SupplierInvoice: { Balance: 200, Total: 200, Booked: true, Currency: "SEK" } });
     await tool("fortnox_create_supplier_invoice_payment")({ ...args, amount: 200 });
     expect(posted()).toEqual([expect.objectContaining({ Amount: 200 })]);
+  });
+
+  it("keeps a payment on an overpaid ordinary invoice positive, and refuses it as a duplicate", async () => {
+    const overpaid = { SupplierInvoice: { Credit: false, Balance: -200, Total: 1000, Booked: true, Currency: "SEK" } };
+    mockFortnox(overpaid);
+    const res = await tool("fortnox_create_supplier_invoice_payment")({ ...args, amount: 100 });
+    expect(res.content[0].text).toMatch(/already fully paid/);
+    expect(posted()).toEqual([]);
+    await tool("fortnox_create_supplier_invoice_payment")({ ...args, amount: 100, allow_overpayment: true });
+    expect(posted()).toEqual([expect.objectContaining({ Amount: 100 })]);
   });
 
   it("negates both amounts of a foreign-currency refund", async () => {
