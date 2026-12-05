@@ -119,7 +119,7 @@ That's it! You can now ask Claude to manage your Fortnox invoices, customers, an
 - `fortnox_update_supplier_invoice` - Change an unbooked supplier invoice
 - `fortnox_cancel_supplier_invoice` - Cancel an unbooked supplier invoice
 - `fortnox_bookkeep_supplier_invoice` - Book a supplier invoice (creates its voucher; irreversible)
-- `fortnox_create_supplier_invoice_payment` - Register a payment, **unbooked** (accrual method: on a booked invoice only)
+- `fortnox_create_supplier_invoice_payment` - Register a payment, **unbooked** (accrual method: on a booked invoice only). On a credit note it registers the refund the supplier paid back, as a negative payment
 - `fortnox_delete_supplier_invoice_payment` - Delete an unbooked payment
 - `fortnox_bookkeep_supplier_invoice_payment` - Book a payment (creates its voucher; irreversible)
 - `fortnox_list_supplier_invoice_payments` - List payments, optionally for one invoice

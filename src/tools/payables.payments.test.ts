@@ -322,3 +322,54 @@ describe("fortnox_create_supplier_invoice_payment on an unbooked invoice", () =>
     expect(posts()).toHaveLength(1);
   });
 });
+
+describe("fortnox_create_supplier_invoice_payment on a credit note (refund)", () => {
+  const creditNote = (extra: Record<string, unknown> = {}) =>
+    ({ SupplierInvoice: { Balance: -200, Total: -200, Booked: true, Currency: "SEK", InvoiceDate: "2026-03-01", ...extra } });
+  const posted = () => request.mock.calls.filter((c) => c[1] === "POST").map((c) => (c[2] as { SupplierInvoicePayment: Record<string, unknown> }).SupplierInvoicePayment);
+
+  const mockFortnox = (inv: unknown) => request.mockImplementation(async (endpoint: string, verb?: string) => {
+    if (endpoint === "/3/supplierinvoices/7") return inv as never;
+    if (endpoint === "/3/supplierinvoicepayments" && verb === "POST") {
+      return { SupplierInvoicePayment: { Number: 9, InvoiceNumber: "7", Amount: -200, Booked: false } } as never;
+    }
+    throw new Error(`unexpected ${verb ?? "GET"} ${endpoint}`);
+  });
+  const args = { given_number: "7", payment_date: "2026-03-20", mode_of_payment: "BG" };
+
+  it("registers the refund as a negative payment", async () => {
+    mockFortnox(creditNote());
+    const res = await tool("fortnox_create_supplier_invoice_payment")({ ...args, amount: 200 });
+    expect(res.isError).toBeFalsy();
+    expect(JSON.parse(res.content[0].text)).toMatchObject({ success: true, refund: true });
+    expect(posted()).toEqual([expect.objectContaining({ InvoiceNumber: "7", Amount: -200, ModeOfPayment: "BG" })]);
+  });
+
+  it("refuses a refund larger than the remaining credit, unless allow_overpayment", async () => {
+    mockFortnox(creditNote({ Balance: -50 }));
+    const res = await tool("fortnox_create_supplier_invoice_payment")({ ...args, amount: 200 });
+    expect(res.content[0].text).toMatch(/exceeds the credit note's remaining credit 50\.00.*Nothing was registered/s);
+    expect(posted()).toEqual([]);
+    await tool("fortnox_create_supplier_invoice_payment")({ ...args, amount: 200, allow_overpayment: true });
+    expect(posted()).toEqual([expect.objectContaining({ Amount: -200 })]);
+  });
+
+  it("refuses a second refund on a fully refunded credit note", async () => {
+    mockFortnox(creditNote({ Balance: 0 }));
+    const res = await tool("fortnox_create_supplier_invoice_payment")({ ...args, amount: 200 });
+    expect(res.content[0].text).toMatch(/already fully refunded/);
+    expect(posted()).toEqual([]);
+  });
+
+  it("keeps a normal invoice's payment positive", async () => {
+    mockFortnox({ SupplierInvoice: { Balance: 200, Total: 200, Booked: true, Currency: "SEK" } });
+    await tool("fortnox_create_supplier_invoice_payment")({ ...args, amount: 200 });
+    expect(posted()).toEqual([expect.objectContaining({ Amount: 200 })]);
+  });
+
+  it("negates both amounts of a foreign-currency refund", async () => {
+    mockFortnox(creditNote({ Balance: -100, Total: -100, Currency: "EUR", CurrencyRate: 11, CurrencyUnit: 1 }));
+    await tool("fortnox_create_supplier_invoice_payment")({ ...args, amount: 100, amount_sek: 1150 });
+    expect(posted()).toEqual([expect.objectContaining({ Amount: -1150, AmountCurrency: -100, Currency: "EUR", CurrencyRate: 11.5 })]);
+  });
+});

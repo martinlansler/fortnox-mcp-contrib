@@ -81,15 +81,15 @@ const GivenNumberSchema = z.object({
 
 const CreatePaymentSchema = z.object({
   given_number: z.string().min(1).describe("Supplier invoice löpnummer (GivenNumber) being paid"),
-  amount: z.number().positive().describe("Amount paid, in the invoice currency (e.g. USD for a USD invoice)"),
+  amount: z.number().positive().describe("Amount paid, in the invoice currency (e.g. USD for a USD invoice), always positive. On a credit note (negative balance) it is the refund the supplier paid back; the tool registers it as a negative payment."),
   amount_sek: z.number().positive().optional()
-    .describe("For a foreign-currency invoice: what the payment cost in SEK (the bank's amount). Omit to use the invoice's currency rate; Fortnox books any difference as exchange gain/loss."),
+    .describe("For a foreign-currency invoice: what the payment (or refund) came to in SEK (the bank's amount), always positive. Omit to use the invoice's currency rate; Fortnox books any difference as exchange gain/loss."),
   payment_date: date().describe("Payment date"),
   mode_of_payment: z.string().min(1).max(10)
     .describe("Fortnox mode of payment code; it decides the credit account (see fortnox_list_modes_of_payment)"),
   information: z.string().max(100).optional().describe("Payment information text"),
   allow_overpayment: z.boolean().optional()
-    .describe("Register even if amount exceeds the invoice's remaining balance (or the invoice is already paid). Cancelled invoices, credit notes and (under the accrual method) unbooked invoices are always refused.")
+    .describe("Register even if amount exceeds the invoice's remaining balance (or the credit note's remaining credit), or the invoice is already settled. Cancelled invoices and (under the accrual method) unbooked invoices are always refused.")
 }).strict();
 
 const PaymentNumberSchema = z.object({
@@ -318,8 +318,16 @@ const isUnbooked = (inv: { Booked?: boolean | string }) => inv.Booked === false 
  * `refuseUnbooked` is for accrual-method companies, where Fortnox only takes payments on
  * booked invoices; under the cash method an invoice is booked together with its payment.
  */
+/**
+ * Whether this supplier invoice is a credit note: a negative balance, or a negative total once
+ * it has been settled. A payment on it is the refund the supplier pays back.
+ */
+export function isCreditNote(inv: { Balance?: string | number; Total?: string | number }): boolean {
+  return Number(inv.Balance ?? 0) < -0.005 || Number(inv.Total ?? 0) < -0.005;
+}
+
 export function checkPayment(
-  inv: { Balance?: string | number; Cancelled?: boolean | string; Booked?: boolean | string },
+  inv: { Balance?: string | number; Total?: string | number; Cancelled?: boolean | string; Booked?: boolean | string },
   amount: number,
   allowOverpayment = false,
   refuseUnbooked = true
@@ -327,7 +335,6 @@ export function checkPayment(
   const yes = (v: unknown) => v === true || v === "true";
   if (yes(inv.Cancelled)) return "The invoice is cancelled.";
   const balance = Number(inv.Balance ?? 0);
-  if (balance < -0.005) return "This is a credit note (negative balance); registering its refund is not supported by this tool.";
   // Under the accrual method Fortnox refuses payments on unbooked invoices ("Fakturan är inte
   // bokförd"). Only an explicit false counts: a response without the field is left to Fortnox.
   if (refuseUnbooked && isUnbooked(inv)) {
@@ -335,6 +342,15 @@ export function checkPayment(
       "Fortnox doesn't accept payments on unbooked invoices.";
   }
   if (allowOverpayment) return null;
+  if (isCreditNote(inv)) {
+    // amount is the refund, given as a positive number; the remaining credit is -balance.
+    const credit = -balance;
+    if (credit <= 0.005) return "The credit note is already fully refunded (balance 0) - is this a duplicate refund?";
+    if (amount > credit + 0.005) {
+      return `Refund ${amount.toFixed(2)} exceeds the credit note's remaining credit ${credit.toFixed(2)}.`;
+    }
+    return null;
+  }
   if (balance <= 0.005) return "The invoice is already fully paid (balance 0) - is this a duplicate payment?";
   if (amount > balance + 0.005) {
     return `Amount ${amount.toFixed(2)} exceeds the remaining balance ${balance.toFixed(2)}.`;
@@ -373,7 +389,7 @@ async function usesAccrualMethod(date: string | undefined): Promise<boolean> {
 }
 
 type PaymentInvoiceApi = {
-  Balance?: string | number; Cancelled?: boolean | string; Booked?: boolean | string; InvoiceDate?: string;
+  Balance?: string | number; Total?: string | number; Cancelled?: boolean | string; Booked?: boolean | string; InvoiceDate?: string;
   Currency?: string; CurrencyRate?: string | number; CurrencyUnit?: string | number;
 };
 
@@ -637,7 +653,12 @@ so book the invoice first with fortnox_bookkeep_supplier_invoice; under the cash
 is booked with its payment. The payment itself is created UNBOOKED; book it with fortnox_bookkeep_supplier_invoice_payment, or remove it with fortnox_delete_supplier_invoice_payment.
 The mode of payment decides the credit account (e.g. a bank account such as 1930).
 amount is in the invoice currency. For a foreign-currency invoice also give amount_sek (what the bank
-charged); without it the invoice's own rate is used.`,
+charged); without it the invoice's own rate is used.
+Credit notes (a supplier invoice with a negative balance): register the refund the supplier paid back
+the same way, with amount (and amount_sek) as positive numbers. The tool sends it to Fortnox as a
+negative payment, and refuses a refund larger than the remaining credit unless allow_overpayment.
+Offsetting a credit note against another invoice (kvittning) is not supported. Note: negative
+supplier invoice payments have not yet been checked against a real Fortnox company.`,
     inputSchema: CreatePaymentSchema,
     annotations: WRITE
   }, async (p) => {
@@ -649,16 +670,20 @@ charged); without it the invoice's own rate is used.`,
       // Balance is in the invoice currency, like amount.
       const refusal = checkPayment(inv, p.amount, p.allow_overpayment, refuseUnbooked);
       if (refusal) return buildErrorResponse(new Error(`${refusal} Nothing was registered.`));
+      // A refund on a credit note goes to Fortnox as a negative payment (not yet verified against
+      // a real company); the caller always gives positive amounts.
+      const refund = isCreditNote(inv);
+      const sign = refund ? -1 : 1;
       const body: Record<string, unknown> = {
         InvoiceNumber: p.given_number,
         PaymentDate: p.payment_date,
         ModeOfPayment: p.mode_of_payment,
-        ...paymentAmounts(inv, p.amount, p.amount_sek)
+        ...paymentAmounts(inv, sign * p.amount, p.amount_sek === undefined ? undefined : sign * p.amount_sek)
       };
       if (p.information) body.Information = p.information;
       const res = await fortnoxRequest<{ SupplierInvoicePayment: PaymentApi }>(
         "/3/supplierinvoicepayments", "POST", { SupplierInvoicePayment: body });
-      return json({ success: true, ...summarizePayment(res.SupplierInvoicePayment) });
+      return json({ success: true, ...(refund ? { refund: true } : {}), ...summarizePayment(res.SupplierInvoicePayment) });
     } catch (e) { return buildErrorResponse(e); }
   });
 
