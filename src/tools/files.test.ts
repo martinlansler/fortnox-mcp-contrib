@@ -228,7 +228,7 @@ describe("unlink tools", () => {
   });
 
   it("refuses a voucher connection in another series, number or year", async () => {
-    for (const other of [{ VoucherSeries: "B" }, { VoucherNumber: "13" }, { VoucherYear: 2 }]) {
+    for (const other of [{ VoucherSeries: "B" }, { VoucherNumber: "13" }, { VoucherYear: 2 }, { VoucherYear: undefined }, { VoucherYear: null }]) {
       request.mockReset();
       request.mockResolvedValue({ VoucherFileConnection: { FileId: "file-2", VoucherSeries: "A", VoucherNumber: "12", VoucherYear: 3, ...other } } as never);
       const res = await tool("fortnox_unlink_file_from_voucher")({ file_id: "file-2", voucher_series: "A", voucher_number: 12, voucher_year: 3 });

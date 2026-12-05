@@ -434,7 +434,7 @@ identifies the connection by the file id alone. Link a file again with fortnox_l
         endpoint)).VoucherFileConnection;
       const wanted = `${voucher_series}${voucher_number}`;
       const matches = !!c && c.VoucherSeries === voucher_series && Number(c.VoucherNumber) === voucher_number &&
-        (c.VoucherYear === undefined || c.VoucherYear === null || Number(c.VoucherYear) === voucher_year);
+        c.VoucherYear !== undefined && c.VoucherYear !== null && Number(c.VoucherYear) === voucher_year;
       if (!matches) {
         const actual = c ? `voucher ${c.VoucherSeries ?? "?"}${c.VoucherNumber ?? "?"} (year ${c.VoucherYear ?? "?"})` : "(unknown)";
         throw new Error(`File ${file_id} is linked to ${actual}, not voucher ${wanted} (year ${voucher_year}). Nothing was removed.`);
