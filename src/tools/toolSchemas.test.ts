@@ -11,7 +11,9 @@ function zodFieldNames(schema: unknown): string[] {
   let s = schema as z.ZodTypeAny | Record<string, z.ZodTypeAny> | undefined;
   if (!s) return [];
   if (!(s instanceof z.ZodType)) return Object.keys(s);
-  while (s instanceof z.ZodEffects) s = s.innerType();
+  // zod 3 wraps a refined schema in ZodEffects; zod 4 has no such class and keeps it a ZodObject.
+  const Effects = (z as unknown as { ZodEffects?: new (...a: never[]) => { innerType(): z.ZodTypeAny } }).ZodEffects;
+  while (Effects && s instanceof Effects) s = (s as unknown as { innerType(): z.ZodTypeAny }).innerType();
   return s instanceof z.ZodObject ? Object.keys(s.shape) : [];
 }
 
