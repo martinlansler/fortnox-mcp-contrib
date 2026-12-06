@@ -6,14 +6,11 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { z } from "zod";
 
-// The field names of a tool's zod input schema, looking through wrappers such as .refine().
+// The field names of a tool's zod input schema (a zod object, or a plain shape).
 function zodFieldNames(schema: unknown): string[] {
-  let s = schema as z.ZodTypeAny | Record<string, z.ZodTypeAny> | undefined;
+  const s = schema as z.ZodType | Record<string, z.ZodType> | undefined;
   if (!s) return [];
   if (!(s instanceof z.ZodType)) return Object.keys(s);
-  // zod 3 wraps a refined schema in ZodEffects; zod 4 has no such class and keeps it a ZodObject.
-  const Effects = (z as unknown as { ZodEffects?: new (...a: never[]) => { innerType(): z.ZodTypeAny } }).ZodEffects;
-  while (Effects && s instanceof Effects) s = (s as unknown as { innerType(): z.ZodTypeAny }).innerType();
   return s instanceof z.ZodObject ? Object.keys(s.shape) : [];
 }
 

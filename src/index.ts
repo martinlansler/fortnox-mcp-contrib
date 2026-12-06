@@ -26,13 +26,13 @@
 
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
-import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import express from "express";
 
 import { loadConfig, validateEnvironment, logConfig } from "./config.js";
 import { getFortnoxAuth } from "./services/auth.js";
 import { getStorageFromEnv } from "./auth/storage/index.js";
 import { runRemoteServer } from "./server/remote.js";
+import { handleStatelessMcpRequest } from "./server/mcpHttp.js";
 import { registerCustomerTools } from "./tools/customers.js";
 import { registerInvoiceTools } from "./tools/invoices.js";
 import { registerSupplierTools } from "./tools/suppliers.js";
@@ -99,7 +99,6 @@ async function runLocalHTTP(): Promise<void> {
     process.exit(1);
   }
 
-  const server = createMcpServer({ allowLocalFiles: false });
   const app = express();
   // Large enough for a PDF sent as base64 to fortnox_upload_to_inbox (the default is 100 KB).
   app.use(express.json({ limit: "20mb" }));
@@ -111,16 +110,13 @@ async function runLocalHTTP(): Promise<void> {
 
   // MCP endpoint
   app.post("/mcp", async (req, res) => {
-    // Create new transport for each request (stateless)
-    const transport = new StreamableHTTPServerTransport({
-      sessionIdGenerator: undefined,
-      enableJsonResponse: true
-    });
-
-    res.on("close", () => transport.close());
-
-    await server.connect(transport);
-    await transport.handleRequest(req, res, req.body);
+    // A new server and transport for each request (stateless); see handleStatelessMcpRequest.
+    try {
+      await handleStatelessMcpRequest(() => createMcpServer({ allowLocalFiles: false }), req, res);
+    } catch (error) {
+      console.error("[MCP] Request error:", error);
+      if (!res.headersSent) res.status(500).json({ error: "Internal server error" });
+    }
   });
 
   const port = parseInt(process.env.PORT || "3000", 10);
