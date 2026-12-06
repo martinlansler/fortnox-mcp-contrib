@@ -661,8 +661,8 @@ charged); without it the invoice's own rate is used.
 Credit notes (a supplier invoice Fortnox marks as Credit): register the refund the supplier paid back
 the same way, with amount (and amount_sek) as positive numbers. The tool sends it to Fortnox as a
 negative payment, and refuses a refund larger than the remaining credit unless allow_overpayment.
-Offsetting a credit note against another invoice (kvittning) is not supported. Note: negative
-supplier invoice payments have not yet been checked against a real Fortnox company.`,
+Offsetting a credit note against another invoice (kvittning) is not supported. A SEK refund has
+been checked against a Fortnox test company; a foreign-currency refund has not.`,
     inputSchema: CreatePaymentSchema,
     annotations: WRITE
   }, async (p) => {
@@ -674,8 +674,8 @@ supplier invoice payments have not yet been checked against a real Fortnox compa
       // Balance is in the invoice currency, like amount.
       const refusal = checkPayment(inv, p.amount, p.allow_overpayment, refuseUnbooked);
       if (refusal) return buildErrorResponse(new Error(`${refusal} Nothing was registered.`));
-      // A refund on a credit note goes to Fortnox as a negative payment (not yet verified against
-      // a real company); the caller always gives positive amounts.
+      // A refund on a credit note goes to Fortnox as a negative payment (checked in SEK against a
+      // test company); the caller always gives positive amounts.
       const refund = isCreditNote(inv);
       const sign = refund ? -1 : 1;
       const body: Record<string, unknown> = {
