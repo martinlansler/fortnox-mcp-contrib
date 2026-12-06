@@ -1,6 +1,6 @@
 import express, { Express, Request, Response, NextFunction } from "express";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
+import { handleStatelessMcpRequest } from "./mcpHttp.js";
 import { mcpAuthRouter } from "@modelcontextprotocol/sdk/server/auth/router.js";
 import { requireBearerAuth } from "@modelcontextprotocol/sdk/server/auth/middleware/bearerAuth.js";
 
@@ -105,24 +105,28 @@ export function createRemoteServer(options: RemoteServerOptions): Express {
     }
   });
 
-  const mcpServer = new McpServer({
-    name: "fortnox-mcp-server",
-    version: "1.0.0",
-  });
+  // A new server for every request: see handleStatelessMcpRequest.
+  const createMcpServer = (): McpServer => {
+    const mcpServer = new McpServer({
+      name: "fortnox-mcp-server",
+      version: "1.0.0",
+    });
 
-  registerCustomerTools(mcpServer);
-  registerInvoiceTools(mcpServer);
-  registerSupplierTools(mcpServer);
-  registerSupplierInvoiceTools(mcpServer);
-  registerAccountTools(mcpServer);
-  registerVoucherTools(mcpServer);
-  registerCompanyTools(mcpServer);
-  registerAnalyticsTools(mcpServer);
-  registerOrderTools(mcpServer);
-  registerBIAnalyticsTools(mcpServer);
-  registerPayablesTools(mcpServer);
-  // The remote server's disk is not the caller's: no path-based upload here.
-  registerFileTools(mcpServer, { allowLocalFiles: false });
+    registerCustomerTools(mcpServer);
+    registerInvoiceTools(mcpServer);
+    registerSupplierTools(mcpServer);
+    registerSupplierInvoiceTools(mcpServer);
+    registerAccountTools(mcpServer);
+    registerVoucherTools(mcpServer);
+    registerCompanyTools(mcpServer);
+    registerAnalyticsTools(mcpServer);
+    registerOrderTools(mcpServer);
+    registerBIAnalyticsTools(mcpServer);
+    registerPayablesTools(mcpServer);
+    // The remote server's disk is not the caller's: no path-based upload here.
+    registerFileTools(mcpServer, { allowLocalFiles: false });
+    return mcpServer;
+  };
 
   // Protected MCP endpoint
   app.post(
@@ -141,20 +145,10 @@ export function createRemoteServer(options: RemoteServerOptions): Express {
           return;
         }
 
-        const transport = new StreamableHTTPServerTransport({
-          sessionIdGenerator: undefined,
-          enableJsonResponse: true,
-        });
-
-        res.on("close", () => transport.close());
-
-        await runWithContext({ userId }, async () => {
-          await mcpServer.connect(transport);
-          await transport.handleRequest(req, res, req.body);
-        });
+        await runWithContext({ userId }, () => handleStatelessMcpRequest(createMcpServer, req, res));
       } catch (error) {
         console.error("[MCP] Request error:", error);
-        res.status(500).json({ error: "Internal server error" });
+        if (!res.headersSent) res.status(500).json({ error: "Internal server error" });
       }
     }
   );

@@ -54,8 +54,8 @@ const UploadFilesSchema = z.object({
     .describe("Upload every PDF/image in this directory (not recursive) instead of listing files"),
   folder_id: z.string().max(100).optional().describe("Inbox folder id; default is the inbox root")
 }).strict();
-// Cross-field rules are checked in the handler: a top-level .refine() would turn
-// this into a ZodEffects and the MCP SDK would advertise an empty input schema.
+// Cross-field rules are checked in the handler, so every check gives its own message before
+// anything is sent to Fortnox.
 
 const ListInboxSchema = z.object({
   folder_id: z.string().max(100).optional().describe("Folder id; omit for the inbox root")

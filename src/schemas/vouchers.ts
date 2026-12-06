@@ -209,9 +209,9 @@ export const AccountActivitySchema = z.object({
     .default(ResponseFormat.MARKDOWN)
     .describe("Output format: 'markdown' or 'json'")
 }).strict();
-// No top-level .refine() here: it turns the schema into a ZodEffects, which the MCP SDK lists
-// with empty properties, so clients can't see the arguments. The "at least one account filter"
-// check is done in the tool handler instead.
+// The "at least one account filter" check is done in the tool handler, with its own message,
+// before anything is sent to Fortnox. (Under zod 3 a top-level .refine() here hid every
+// argument from clients; the toolSchemas test guards against that.)
 
 export type AccountActivityInput = z.infer<typeof AccountActivitySchema>;
 
