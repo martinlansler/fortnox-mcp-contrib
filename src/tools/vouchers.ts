@@ -80,6 +80,11 @@ interface VoucherSeriesListResponse {
 /**
  * Register all voucher-related tools
  */
+/** Round an amount to öre (two decimals), so summed floats don't show as 2821.1399999999994. */
+export function roundOre(amount: number): number {
+  return Math.round((amount + Number.EPSILON) * 100) / 100;
+}
+
 export function registerVoucherTools(server: McpServer): void {
   // List vouchers
   server.registerTool(
@@ -471,7 +476,9 @@ Args:
   - response_format ('markdown' | 'json'): Output format
 
 Returns:
-  Transactions matching the account criteria with optional summary.
+  Transactions matching the account criteria with optional summary. In the summary, totals are
+  rounded to two decimals and net_change is debit minus credit: positive when the debit side grew
+  (e.g. more money on 1930, a larger cost), negative when a liability or revenue account grew.
 
 Examples:
   - First call fortnox_list_financial_years to find that ID 4 = 2025
@@ -635,9 +642,11 @@ Examples:
           ? Array.from(accountSummary.entries())
               .map(([account, data]) => ({
                 account,
-                total_debit: data.debit,
-                total_credit: data.credit,
-                net_change: data.credit - data.debit,
+                total_debit: roundOre(data.debit),
+                total_credit: roundOre(data.credit),
+                // Debit minus credit, as in a balance report: positive when the debit side grew
+                // (more money on a bank account, a larger cost), negative for a growing liability.
+                net_change: roundOre(data.debit - data.credit),
                 transaction_count: data.count
               }))
               .sort((a, b) => a.account - b.account)
