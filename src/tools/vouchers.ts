@@ -78,13 +78,23 @@ interface VoucherSeriesListResponse {
 }
 
 /**
- * Register all voucher-related tools
+ * An amount in whole öre. Account totals are summed in öre, so they are exact and don't show
+ * floating-point noise such as 2821.1399999999994.
  */
-/** Round an amount to öre (two decimals), so summed floats don't show as 2821.1399999999994. */
-export function roundOre(amount: number): number {
-  return Math.round((amount + Number.EPSILON) * 100) / 100;
+export function toOre(amount: number | undefined): number {
+  const a = amount || 0;
+  // Round half away from zero, the same for debit and credit amounts.
+  return Math.sign(a) * Math.round(Math.abs(a) * 100);
 }
 
+/** Öre back to kronor; never -0, so a balanced account shows 0. */
+export function fromOre(ore: number): number {
+  return ore === 0 ? 0 : ore / 100;
+}
+
+/**
+ * Register all voucher-related tools
+ */
 export function registerVoucherTools(server: McpServer): void {
   // List vouchers
   server.registerTool(
@@ -573,6 +583,7 @@ Examples:
           credit: number;
         }> = [];
 
+        // Debit and credit per account, in whole öre.
         const accountSummary = new Map<number, { debit: number; credit: number; count: number }>();
 
         // Process vouchers in batches of 10
@@ -616,8 +627,8 @@ Examples:
                 // Update summary
                 if (params.include_summary) {
                   const existing = accountSummary.get(row.Account) || { debit: 0, credit: 0, count: 0 };
-                  existing.debit += row.Debit || 0;
-                  existing.credit += row.Credit || 0;
+                  existing.debit += toOre(row.Debit);
+                  existing.credit += toOre(row.Credit);
                   existing.count += 1;
                   accountSummary.set(row.Account, existing);
                 }
@@ -642,11 +653,11 @@ Examples:
           ? Array.from(accountSummary.entries())
               .map(([account, data]) => ({
                 account,
-                total_debit: roundOre(data.debit),
-                total_credit: roundOre(data.credit),
+                total_debit: fromOre(data.debit),
+                total_credit: fromOre(data.credit),
                 // Debit minus credit, as in a balance report: positive when the debit side grew
                 // (more money on a bank account, a larger cost), negative for a growing liability.
-                net_change: roundOre(data.debit - data.credit),
+                net_change: fromOre(data.debit - data.credit),
                 transaction_count: data.count
               }))
               .sort((a, b) => a.account - b.account)
@@ -700,7 +711,7 @@ Examples:
             lines.push("");
             lines.push("## Summary");
             lines.push("");
-            lines.push("| Account | Total Debit | Total Credit | Net Change | Transactions |");
+            lines.push("| Account | Total Debit | Total Credit | Net (Debit − Credit) | Transactions |");
             lines.push("|---------|-------------|--------------|------------|--------------|");
 
             for (const s of summaryArray) {

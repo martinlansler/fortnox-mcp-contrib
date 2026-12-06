@@ -128,6 +128,30 @@ describe("fortnox_account_activity", () => {
     await client.close();
   });
 
+  it("shows a balanced account as exactly 0, and the sign in the markdown table", async () => {
+    fetchAll.mockResolvedValue({
+      items: [1, 2].map((n) => ({ VoucherSeries: "A", VoucherNumber: n, TransactionDate: "2026-01-15" })),
+      total: 2, pagesFetched: 1, truncated: false
+    } as never);
+    // Debit 0.1 + 0.2 against credit 0.3 is -5.5e-17 in floating point.
+    const rows: Record<number, Array<{ Account: number; Debit: number; Credit: number }>> = {
+      1: [{ Account: 1930, Debit: 0.1, Credit: 0 }, { Account: 1930, Debit: 0.2, Credit: 0 }, { Account: 2440, Debit: 0, Credit: 0.3 }],
+      2: [{ Account: 1930, Debit: 0, Credit: 0.3 }, { Account: 2440, Debit: 0.3, Credit: 0 }]
+    };
+    request.mockImplementation(async (endpoint: string) => {
+      const n = Number(endpoint.split("/").pop());
+      return { Voucher: { VoucherSeries: "A", VoucherNumber: n, TransactionDate: "2026-01-15", Description: "Acme AB", VoucherRows: rows[n] } } as never;
+    });
+    const client = await connectedClient();
+    const json = await client.callTool({ name: "fortnox_account_activity", arguments: { account_numbers: [1930], response_format: "json" } });
+    const net = JSON.parse(text(json)).summary[0].net_change;
+    expect(Object.is(net, 0)).toBe(true);
+    const md = text(await client.callTool({ name: "fortnox_account_activity", arguments: { account_number: 1930 } }));
+    expect(md).toContain("| Account | Total Debit | Total Credit | Net (Debit − Credit) | Transactions |");
+    expect(md).not.toContain("-0,00");
+    await client.close();
+  });
+
   it("still rejects an argument of the wrong type", async () => {
     const client = await connectedClient();
     const res = await client.callTool({ name: "fortnox_account_activity", arguments: { account_number: "1930" } });
