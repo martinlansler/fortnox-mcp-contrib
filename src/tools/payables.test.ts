@@ -273,7 +273,10 @@ describe("paymentAmounts", () => {
   });
   it("sends a foreign amount as AmountCurrency with the SEK amount and rate", () => {
     expect(paymentAmounts({ Currency: "USD", CurrencyRate: "10.5", CurrencyUnit: 1 }, 100))
-      .toEqual({ Amount: 1050, AmountCurrency: 100, CurrencyRate: 10.5, CurrencyUnit: 1 });
+      .toEqual({ Amount: 1050, AmountCurrency: 100, CurrencyRate: 10.5 });
+    // A currency quoted per 100 units: the rate stays per the invoice's unit, which isn't sent.
+    expect(paymentAmounts({ Currency: "JPY", CurrencyRate: 7, CurrencyUnit: 100 }, 1000))
+      .toEqual({ Amount: 70, AmountCurrency: 1000, CurrencyRate: 7 });
     expect(paymentAmounts({ Currency: "USD", CurrencyRate: 10.5 }, 100, 1032.4))
       .toMatchObject({ Amount: 1032.4, AmountCurrency: 100, CurrencyRate: 10.324 });
   });
