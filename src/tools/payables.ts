@@ -355,7 +355,7 @@ export function checkPayment(
     // amount is the refund, given as a positive number; the remaining credit is -balance.
     const credit = -balance;
     if (credit <= 0.005) {
-      return `The credit note is already fully refunded (remaining credit 0${counting("refunds")}) - is this a duplicate refund?`;
+      return `The credit note is already fully refunded (remaining credit ${credit.toFixed(2)}${counting("refunds")}) - is this a duplicate refund?`;
     }
     if (amount > credit + 0.005) {
       return `Refund ${amount.toFixed(2)} exceeds the credit note's remaining credit ${credit.toFixed(2)}${counting("refunds")}.`;
@@ -363,7 +363,7 @@ export function checkPayment(
     return null;
   }
   if (balance <= 0.005) {
-    return `The invoice is already fully paid (balance 0${counting("payments")}) - is this a duplicate payment?`;
+    return `The invoice is already fully paid (balance ${balance.toFixed(2)}${counting("payments")}) - is this a duplicate payment?`;
   }
   if (amount > balance + 0.005) {
     return `Amount ${amount.toFixed(2)} exceeds the remaining balance ${balance.toFixed(2)}${counting("payments")}.`;
@@ -441,25 +441,51 @@ export function paymentAmounts(inv: PaymentInvoiceApi, amount: number, amountSek
  * The sum of an invoice's unbooked payments, in the invoice currency and signed as Fortnox stores
  * them (a refund is negative). Fortnox's Balance leaves unbooked payments out, so without this two
  * unbooked payments could together pay, or refund, more than the invoice. A foreign-currency
- * payment's AmountCurrency is only in the payment itself, so those are fetched one by one.
- * Throws when the payments can't all be read.
+ * payment's AmountCurrency is only in the payment itself, so those are fetched one by one, as is
+ * a list item without Booked or Amount (fail closed rather than skip it). Each such call is retried
+ * once on a rate limit or server error. Throws when the payments can't all be read.
  */
-export async function unbookedPaymentsTotal(givenNumber: string, currency: string): Promise<number> {
+export async function unbookedPaymentsTotal(
+  givenNumber: string,
+  currency: string,
+  wait: (ms: number) => Promise<void> = sleep
+): Promise<number> {
   const all = await fetchAllPages<PaymentApi, {
     SupplierInvoicePayments?: PaymentApi[];
     MetaInformation?: { "@TotalResources"?: number };
   }>("/3/supplierinvoicepayments", { invoicenumber: givenNumber },
     (r) => r.SupplierInvoicePayments || [], (r) => r.MetaInformation?.["@TotalResources"] || 0);
-  if (all.truncated) throw new Error(`not every payment could be read (${all.truncationReason})`);
+  if (all.truncated) throw new Error(`not every payment could be read: ${all.truncationReason}`);
+  const fetchPayment = async (n: number): Promise<PaymentApi> => {
+    const get = () => fortnoxRequest<{ SupplierInvoicePayment?: PaymentApi }>(
+      `/3/supplierinvoicepayments/${enc(String(n))}`);
+    let res: { SupplierInvoicePayment?: PaymentApi };
+    try {
+      res = await get();
+    } catch (e) {
+      if (!isTransientError(e)) throw e;
+      await wait(retryDelayMs(e));
+      res = await get();
+    }
+    if (!res.SupplierInvoicePayment) throw new Error(`payment ${n} could not be read`);
+    return res.SupplierInvoicePayment;
+  };
   const foreign = currency.toUpperCase() !== "SEK";
   let ore = 0;
   for (const item of all.items) {
-    if (String(item.InvoiceNumber) !== givenNumber || !isUnbooked(item)) continue;
+    if (String(item.InvoiceNumber) !== givenNumber) continue;
+    let full: PaymentApi | undefined;
+    let booked = item.Booked as boolean | string | undefined;
+    if (booked === undefined || booked === null) {
+      full = await fetchPayment(item.Number);
+      booked = full.Booked as boolean | string | undefined;
+      if (booked === undefined || booked === null) throw new Error(`payment ${item.Number} doesn't say whether it is booked`);
+    }
+    if (!isUnbooked({ Booked: booked })) continue;
     let amount = foreign ? undefined : item.Amount;
-    if (amount === undefined) {
-      const full = (await fortnoxRequest<{ SupplierInvoicePayment?: PaymentApi }>(
-        `/3/supplierinvoicepayments/${enc(String(item.Number))}`)).SupplierInvoicePayment;
-      amount = foreign ? full?.AmountCurrency : full?.Amount;
+    if (amount === undefined || amount === null) {
+      full = full ?? await fetchPayment(item.Number);
+      amount = foreign ? full.AmountCurrency : full.Amount;
     }
     if (amount === undefined || amount === null || !Number.isFinite(Number(amount))) {
       throw new Error(`payment ${item.Number} has no amount`);
@@ -704,7 +730,8 @@ Credit notes (a supplier invoice Fortnox marks as Credit): register the refund t
 the same way, with amount (and amount_sek) as positive numbers. The tool sends it to Fortnox as a
 negative payment, and refuses a refund larger than the remaining credit unless allow_overpayment.
 The remaining balance (or credit) counts the invoice's unbooked payments too, since Fortnox's own
-balance only counts booked ones.
+balance only counts booked ones (seen in a Fortnox test company under the accrual method; not yet
+checked under the cash method).
 Offsetting a credit note against another invoice (kvittning) is not supported. A SEK refund has
 been checked against a Fortnox test company; a foreign-currency refund has not.`,
     inputSchema: CreatePaymentSchema,
@@ -722,9 +749,10 @@ been checked against a Fortnox test company; a foreign-currency refund has not.`
         try {
           unbooked = await unbookedPaymentsTotal(p.given_number, inv.Currency || "SEK");
         } catch (e) {
-          return buildErrorResponse(new Error(`Could not check the invoice's unbooked payments ` +
-            `(${e instanceof Error ? e.message : String(e)}). Nothing was registered. ` +
-            `Pass allow_overpayment: true to register it anyway.`));
+          return buildErrorResponse(new Error(`Could not check the invoice's unbooked payments: ` +
+            `${e instanceof Error ? e.message : String(e)}. Nothing was registered. Try again, or check the ` +
+            `payments with fortnox_list_supplier_invoice_payments. allow_overpayment: true registers it ` +
+            `anyway, but turns off every balance check, not only this one.`));
         }
         refusal = checkPayment(inv, p.amount, false, refuseUnbooked, unbooked);
       }
