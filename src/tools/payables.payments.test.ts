@@ -41,6 +41,8 @@ const detail = (n: number, extra: Record<string, unknown> = {}) => ({
 beforeEach(() => {
   request.mockReset();
   pages.mockReset();
+  // No payments on the invoice unless a test says otherwise.
+  pages.mockResolvedValue({ items: [], total: 0, truncated: false } as never);
 });
 
 describe("fortnox_list_supplier_invoice_payments", () => {
@@ -380,6 +382,90 @@ describe("fortnox_create_supplier_invoice_payment on a credit note (refund)", ()
   it("negates both amounts of a foreign-currency refund", async () => {
     mockFortnox(creditNote({ Balance: -100, Total: -100, Currency: "EUR", CurrencyRate: 11, CurrencyUnit: 1 }));
     await tool("fortnox_create_supplier_invoice_payment")({ ...args, amount: 100, amount_sek: 1150 });
-    expect(posted()).toEqual([expect.objectContaining({ Amount: -1150, AmountCurrency: -100, Currency: "EUR", CurrencyRate: 11.5 })]);
+    expect(posted()).toEqual([expect.objectContaining({ Amount: -1150, AmountCurrency: -100, CurrencyRate: 11.5 })]);
+    // Fortnox refuses Currency on a payment: it is read-only there.
+    expect(posted()[0]).not.toHaveProperty("Currency");
+  });
+});
+
+describe("fortnox_create_supplier_invoice_payment counts the invoice's unbooked payments", () => {
+  const posted = () => request.mock.calls.filter((c) => c[1] === "POST").map((c) => (c[2] as { SupplierInvoicePayment: Record<string, unknown> }).SupplierInvoicePayment);
+  const args = { given_number: "7", payment_date: "2026-03-20", mode_of_payment: "BG" };
+  const creditNote = (extra: Record<string, unknown> = {}) =>
+    ({ SupplierInvoice: { Credit: true, Balance: -1000, Total: -1000, Booked: true, Currency: "SEK", ...extra } });
+
+  const mockFortnox = (inv: unknown, details: Record<string, unknown> = {}) => request.mockImplementation(async (endpoint: string, verb?: string) => {
+    if (endpoint === "/3/supplierinvoices/7") return inv as never;
+    if (endpoint === "/3/supplierinvoicepayments" && verb === "POST") {
+      return { SupplierInvoicePayment: { Number: 9, InvoiceNumber: "7", Booked: false } } as never;
+    }
+    const m = endpoint.match(/^\/3\/supplierinvoicepayments\/(\d+)$/);
+    if (m && details[m[1]]) return { SupplierInvoicePayment: details[m[1]] } as never;
+    throw new Error(`unexpected ${verb ?? "GET"} ${endpoint}`);
+  });
+  const payments = (...items: unknown[]) =>
+    pages.mockResolvedValue({ items, total: items.length, truncated: false } as never);
+
+  it("refuses a refund that, with an unbooked refund, exceeds the credit", async () => {
+    mockFortnox(creditNote());
+    payments(listItem(31, "7", { Amount: -400, Booked: false }));
+    const res = await tool("fortnox_create_supplier_invoice_payment")({ ...args, amount: 700 });
+    expect(res.isError).toBe(true);
+    expect(res.content[0].text).toMatch(/Refund 700\.00 exceeds the credit note's remaining credit 600\.00, counting unbooked refunds of 400\.00\..*Nothing was registered/s);
+    expect(posted()).toEqual([]);
+    expect(pages).toHaveBeenCalledWith("/3/supplierinvoicepayments", { invoicenumber: "7" }, expect.any(Function), expect.any(Function));
+  });
+
+  it("registers a refund that fits the credit left after the unbooked refunds", async () => {
+    mockFortnox(creditNote());
+    payments(listItem(31, "7", { Amount: -400, Booked: false }));
+    const res = await tool("fortnox_create_supplier_invoice_payment")({ ...args, amount: 600 });
+    expect(res.isError).toBeFalsy();
+    expect(posted()).toEqual([expect.objectContaining({ Amount: -600 })]);
+  });
+
+  it("refuses a duplicate refund when unbooked refunds already cover the credit", async () => {
+    mockFortnox(creditNote());
+    payments(listItem(31, "7", { Amount: -400, Booked: false }), listItem(32, "7", { Amount: -600, Booked: false }));
+    const res = await tool("fortnox_create_supplier_invoice_payment")({ ...args, amount: 100 });
+    expect(res.content[0].text).toMatch(/already fully refunded \(remaining credit 0, counting unbooked refunds of 1000\.00\)/);
+    expect(posted()).toEqual([]);
+  });
+
+  it("ignores booked payments (already in the balance) and other invoices' payments", async () => {
+    mockFortnox({ SupplierInvoice: { Balance: 600, Total: 1000, Booked: true, Currency: "SEK" } });
+    payments(listItem(31, "7", { Amount: 400, Booked: true }), listItem(32, "8", { Amount: 600, Booked: false }));
+    const res = await tool("fortnox_create_supplier_invoice_payment")({ ...args, amount: 600 });
+    expect(res.isError).toBeFalsy();
+    expect(posted()).toEqual([expect.objectContaining({ Amount: 600 })]);
+  });
+
+  it("refuses an ordinary payment that unbooked payments already cover", async () => {
+    mockFortnox({ SupplierInvoice: { Balance: 1000, Total: 1000, Booked: true, Currency: "SEK" } });
+    payments(listItem(31, "7", { Amount: 1000, Booked: false }));
+    const res = await tool("fortnox_create_supplier_invoice_payment")({ ...args, amount: 1000 });
+    expect(res.content[0].text).toMatch(/already fully paid \(balance 0, counting unbooked payments of 1000\.00\)/);
+    expect(posted()).toEqual([]);
+  });
+
+  it("counts a foreign-currency payment in the invoice currency, from the payment itself", async () => {
+    mockFortnox(creditNote({ Balance: -100, Total: -100, Currency: "EUR", CurrencyRate: 11, CurrencyUnit: 1 }),
+      { 31: { Number: 31, InvoiceNumber: "7", Amount: -440, AmountCurrency: -40, Booked: false } });
+    payments(listItem(31, "7", { Amount: -440, Currency: "EUR", Booked: false }));
+    const res = await tool("fortnox_create_supplier_invoice_payment")({ ...args, amount: 70 });
+    expect(res.content[0].text).toMatch(/remaining credit 60\.00, counting unbooked refunds of 40\.00/);
+    expect(posted()).toEqual([]);
+  });
+
+  it("refuses when the payments can't all be read, unless allow_overpayment", async () => {
+    mockFortnox(creditNote());
+    pages.mockResolvedValue({ items: [], total: 600, truncated: true, truncationReason: "too many pages" } as never);
+    const res = await tool("fortnox_create_supplier_invoice_payment")({ ...args, amount: 100 });
+    expect(res.content[0].text).toMatch(/Could not check the invoice's unbooked payments \(not every payment could be read \(too many pages\)\)\. Nothing was registered/);
+    expect(posted()).toEqual([]);
+    pages.mockClear();
+    await tool("fortnox_create_supplier_invoice_payment")({ ...args, amount: 100, allow_overpayment: true });
+    expect(pages).not.toHaveBeenCalled();
+    expect(posted()).toEqual([expect.objectContaining({ Amount: -100 })]);
   });
 });

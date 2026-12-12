@@ -273,7 +273,7 @@ describe("paymentAmounts", () => {
   });
   it("sends a foreign amount as AmountCurrency with the SEK amount and rate", () => {
     expect(paymentAmounts({ Currency: "USD", CurrencyRate: "10.5", CurrencyUnit: 1 }, 100))
-      .toEqual({ Amount: 1050, AmountCurrency: 100, Currency: "USD", CurrencyRate: 10.5, CurrencyUnit: 1 });
+      .toEqual({ Amount: 1050, AmountCurrency: 100, CurrencyRate: 10.5, CurrencyUnit: 1 });
     expect(paymentAmounts({ Currency: "USD", CurrencyRate: 10.5 }, 100, 1032.4))
       .toMatchObject({ Amount: 1032.4, AmountCurrency: 100, CurrencyRate: 10.324 });
   });

@@ -89,7 +89,7 @@ const CreatePaymentSchema = z.object({
     .describe("Fortnox mode of payment code; it decides the credit account (see fortnox_list_modes_of_payment)"),
   information: z.string().max(100).optional().describe("Payment information text"),
   allow_overpayment: z.boolean().optional()
-    .describe("Register even if amount exceeds the invoice's remaining balance (or the credit note's remaining credit), or the invoice is already settled. Cancelled invoices and (under the accrual method) unbooked invoices are always refused.")
+    .describe("Register even if amount exceeds the invoice's remaining balance (or the credit note's remaining credit), counting its unbooked payments, or the invoice is already settled. Cancelled invoices and (under the accrual method) unbooked invoices are always refused.")
 }).strict();
 
 const PaymentNumberSchema = z.object({
@@ -334,11 +334,16 @@ export function checkPayment(
   inv: { Balance?: string | number; Total?: string | number; Credit?: boolean | string; Cancelled?: boolean | string; Booked?: boolean | string },
   amount: number,
   allowOverpayment = false,
-  refuseUnbooked = true
+  refuseUnbooked = true,
+  unbooked = 0
 ): string | null {
   const yes = (v: unknown) => v === true || v === "true";
   if (yes(inv.Cancelled)) return "The invoice is cancelled.";
-  const balance = Number(inv.Balance ?? 0);
+  // Fortnox's Balance only counts booked payments; `unbooked` is the sum of the invoice's
+  // unbooked payments as Fortnox stores them (negative for refunds), in the invoice currency.
+  const balance = round2(Number(inv.Balance ?? 0) - unbooked);
+  const counting = (what: string) =>
+    Math.abs(unbooked) > 0.005 ? `, counting unbooked ${what} of ${Math.abs(unbooked).toFixed(2)}` : "";
   // Under the accrual method Fortnox refuses payments on unbooked invoices ("Fakturan är inte
   // bokförd"). Only an explicit false counts: a response without the field is left to Fortnox.
   if (refuseUnbooked && isUnbooked(inv)) {
@@ -349,15 +354,19 @@ export function checkPayment(
   if (isCreditNote(inv)) {
     // amount is the refund, given as a positive number; the remaining credit is -balance.
     const credit = -balance;
-    if (credit <= 0.005) return "The credit note is already fully refunded (balance 0) - is this a duplicate refund?";
+    if (credit <= 0.005) {
+      return `The credit note is already fully refunded (remaining credit 0${counting("refunds")}) - is this a duplicate refund?`;
+    }
     if (amount > credit + 0.005) {
-      return `Refund ${amount.toFixed(2)} exceeds the credit note's remaining credit ${credit.toFixed(2)}.`;
+      return `Refund ${amount.toFixed(2)} exceeds the credit note's remaining credit ${credit.toFixed(2)}${counting("refunds")}.`;
     }
     return null;
   }
-  if (balance <= 0.005) return "The invoice is already fully paid (balance 0) - is this a duplicate payment?";
+  if (balance <= 0.005) {
+    return `The invoice is already fully paid (balance 0${counting("payments")}) - is this a duplicate payment?`;
+  }
   if (amount > balance + 0.005) {
-    return `Amount ${amount.toFixed(2)} exceeds the remaining balance ${balance.toFixed(2)}.`;
+    return `Amount ${amount.toFixed(2)} exceeds the remaining balance ${balance.toFixed(2)}${counting("payments")}.`;
   }
   return null;
 }
@@ -418,13 +427,46 @@ export function paymentAmounts(inv: PaymentInvoiceApi, amount: number, amountSek
     }
     sek = round2(amount * rate / unit);
   }
+  // No Currency: Fortnox refuses it on a payment ("Fältet Currency är endast läsbart"); the
+  // payment takes the invoice's currency.
   return {
     Amount: round2(sek),
     AmountCurrency: amount,
-    Currency: currency,
     CurrencyRate: Math.round((sek / amount) * unit * 1e6) / 1e6,
     CurrencyUnit: unit
   };
+}
+
+/**
+ * The sum of an invoice's unbooked payments, in the invoice currency and signed as Fortnox stores
+ * them (a refund is negative). Fortnox's Balance leaves unbooked payments out, so without this two
+ * unbooked payments could together pay, or refund, more than the invoice. A foreign-currency
+ * payment's AmountCurrency is only in the payment itself, so those are fetched one by one.
+ * Throws when the payments can't all be read.
+ */
+export async function unbookedPaymentsTotal(givenNumber: string, currency: string): Promise<number> {
+  const all = await fetchAllPages<PaymentApi, {
+    SupplierInvoicePayments?: PaymentApi[];
+    MetaInformation?: { "@TotalResources"?: number };
+  }>("/3/supplierinvoicepayments", { invoicenumber: givenNumber },
+    (r) => r.SupplierInvoicePayments || [], (r) => r.MetaInformation?.["@TotalResources"] || 0);
+  if (all.truncated) throw new Error(`not every payment could be read (${all.truncationReason})`);
+  const foreign = currency.toUpperCase() !== "SEK";
+  let ore = 0;
+  for (const item of all.items) {
+    if (String(item.InvoiceNumber) !== givenNumber || !isUnbooked(item)) continue;
+    let amount = foreign ? undefined : item.Amount;
+    if (amount === undefined) {
+      const full = (await fortnoxRequest<{ SupplierInvoicePayment?: PaymentApi }>(
+        `/3/supplierinvoicepayments/${enc(String(item.Number))}`)).SupplierInvoicePayment;
+      amount = foreign ? full?.AmountCurrency : full?.Amount;
+    }
+    if (amount === undefined || amount === null || !Number.isFinite(Number(amount))) {
+      throw new Error(`payment ${item.Number} has no amount`);
+    }
+    ore += Math.round(Number(amount) * 100);
+  }
+  return ore / 100;
 }
 
 export function summarizeInvoice(inv: SupplierInvoiceApi) {
@@ -661,6 +703,8 @@ charged); without it the invoice's own rate is used.
 Credit notes (a supplier invoice Fortnox marks as Credit): register the refund the supplier paid back
 the same way, with amount (and amount_sek) as positive numbers. The tool sends it to Fortnox as a
 negative payment, and refuses a refund larger than the remaining credit unless allow_overpayment.
+The remaining balance (or credit) counts the invoice's unbooked payments too, since Fortnox's own
+balance only counts booked ones.
 Offsetting a credit note against another invoice (kvittning) is not supported. A SEK refund has
 been checked against a Fortnox test company; a foreign-currency refund has not.`,
     inputSchema: CreatePaymentSchema,
@@ -672,7 +716,18 @@ been checked against a Fortnox test company; a foreign-currency refund has not.`
       // Only an unbooked invoice needs the accounting method, so most payments skip the lookup.
       const refuseUnbooked = isUnbooked(inv) && await usesAccrualMethod(inv.InvoiceDate);
       // Balance is in the invoice currency, like amount.
-      const refusal = checkPayment(inv, p.amount, p.allow_overpayment, refuseUnbooked);
+      let refusal = checkPayment(inv, p.amount, p.allow_overpayment, refuseUnbooked);
+      if (!refusal && !p.allow_overpayment) {
+        let unbooked: number;
+        try {
+          unbooked = await unbookedPaymentsTotal(p.given_number, inv.Currency || "SEK");
+        } catch (e) {
+          return buildErrorResponse(new Error(`Could not check the invoice's unbooked payments ` +
+            `(${e instanceof Error ? e.message : String(e)}). Nothing was registered. ` +
+            `Pass allow_overpayment: true to register it anyway.`));
+        }
+        refusal = checkPayment(inv, p.amount, false, refuseUnbooked, unbooked);
+      }
       if (refusal) return buildErrorResponse(new Error(`${refusal} Nothing was registered.`));
       // A refund on a credit note goes to Fortnox as a negative payment (checked in SEK against a
       // test company); the caller always gives positive amounts.
