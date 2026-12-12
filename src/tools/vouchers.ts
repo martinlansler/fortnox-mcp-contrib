@@ -653,33 +653,38 @@ Examples:
         const fetched = await fetchVoucherDetails(voucherList, params.financial_year);
         if (fetched.failed.length > 0) return buildErrorResponse(new Error(incompleteMessage(fetched.failed)));
 
-        // Process results
-        for (const voucher of fetched.vouchers) {
-          if (!voucher.VoucherRows) continue;
+        {
+          const details = fetched.vouchers;
 
-          for (const row of voucher.VoucherRows) {
-            if (accountMatches(row.Account)) {
-              matchingTransactions.push({
-                voucher_series: voucher.VoucherSeries,
-                voucher_number: voucher.VoucherNumber,
-                transaction_date: voucher.TransactionDate,
-                voucher_description: voucher.Description,
-                account: row.Account,
-                description: row.Description || null,
-                debit: row.Debit || 0,
-                credit: row.Credit || 0
-              });
+          // Process results
+          for (const voucher of details) {
+            if (!voucher || !voucher.VoucherRows) continue;
 
-              // Update summary
-              if (params.include_summary) {
-                const existing = accountSummary.get(row.Account) || { debit: 0, credit: 0, count: 0 };
-                existing.debit += toOre(row.Debit);
-                existing.credit += toOre(row.Credit);
-                existing.count += 1;
-                accountSummary.set(row.Account, existing);
+            for (const row of voucher.VoucherRows) {
+              if (accountMatches(row.Account)) {
+                matchingTransactions.push({
+                  voucher_series: voucher.VoucherSeries,
+                  voucher_number: voucher.VoucherNumber,
+                  transaction_date: voucher.TransactionDate,
+                  voucher_description: voucher.Description,
+                  account: row.Account,
+                  description: row.Description || null,
+                  debit: row.Debit || 0,
+                  credit: row.Credit || 0
+                });
+
+                // Update summary
+                if (params.include_summary) {
+                  const existing = accountSummary.get(row.Account) || { debit: 0, credit: 0, count: 0 };
+                  existing.debit += toOre(row.Debit);
+                  existing.credit += toOre(row.Credit);
+                  existing.count += 1;
+                  accountSummary.set(row.Account, existing);
+                }
               }
             }
           }
+
         }
 
         // Sort transactions by date descending
@@ -910,25 +915,32 @@ Examples:
           // Fetch details for all vouchers (to check row descriptions too)
           const fetched = await fetchVoucherDetails(voucherList, params.financial_year);
           if (fetched.failed.length > 0) return buildErrorResponse(new Error(incompleteMessage(fetched.failed)));
-          for (const voucher of fetched.vouchers) {
-            const descriptionMatch = textMatches(voucher.Description);
-            const rowMatch = voucher.VoucherRows?.some(row => textMatches(row.Description));
+          {
+            const details = fetched.vouchers;
 
-            if (descriptionMatch || rowMatch) {
-              matchingVouchers.push({
-                voucher_series: voucher.VoucherSeries,
-                voucher_number: voucher.VoucherNumber,
-                transaction_date: voucher.TransactionDate,
-                description: voucher.Description,
-                matched_in: descriptionMatch ? "description" : "row",
-                rows: voucher.VoucherRows?.map(row => ({
-                  account: row.Account,
-                  description: row.Description || null,
-                  debit: row.Debit || 0,
-                  credit: row.Credit || 0
-                }))
-              });
+            for (const voucher of details) {
+              if (!voucher) continue;
+
+              const descriptionMatch = textMatches(voucher.Description);
+              const rowMatch = voucher.VoucherRows?.some(row => textMatches(row.Description));
+
+              if (descriptionMatch || rowMatch) {
+                matchingVouchers.push({
+                  voucher_series: voucher.VoucherSeries,
+                  voucher_number: voucher.VoucherNumber,
+                  transaction_date: voucher.TransactionDate,
+                  description: voucher.Description,
+                  matched_in: descriptionMatch ? "description" : "row",
+                  rows: voucher.VoucherRows?.map(row => ({
+                    account: row.Account,
+                    description: row.Description || null,
+                    debit: row.Debit || 0,
+                    credit: row.Credit || 0
+                  }))
+                });
+              }
             }
+
           }
         } else {
           // Just use the list descriptions
