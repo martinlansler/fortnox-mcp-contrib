@@ -383,8 +383,9 @@ describe("fortnox_create_supplier_invoice_payment on a credit note (refund)", ()
     mockFortnox(creditNote({ Balance: -100, Total: -100, Currency: "EUR", CurrencyRate: 11, CurrencyUnit: 1 }));
     await tool("fortnox_create_supplier_invoice_payment")({ ...args, amount: 100, amount_sek: 1150 });
     expect(posted()).toEqual([expect.objectContaining({ Amount: -1150, AmountCurrency: -100, CurrencyRate: 11.5 })]);
-    // Fortnox refuses Currency on a payment: it is read-only there.
+    // Fortnox refuses Currency and CurrencyUnit on a payment: they are read-only there.
     expect(posted()[0]).not.toHaveProperty("Currency");
+    expect(posted()[0]).not.toHaveProperty("CurrencyUnit");
   });
 });
 
