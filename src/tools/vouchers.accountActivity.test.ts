@@ -9,7 +9,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { fortnoxRequest, fetchAllPages } from "../services/api.js";
-import { registerVoucherTools, fetchVoucherDetails, VOUCHER_RETRY_DELAY_MS } from "./vouchers.js";
+import { registerVoucherTools, fetchVoucherDetails, incompleteMessage, VOUCHER_RETRY_DELAY_MS } from "./vouchers.js";
 
 const request = vi.mocked(fortnoxRequest);
 const fetchAll = vi.mocked(fetchAllPages);
@@ -202,6 +202,17 @@ describe("reading vouchers in full", () => {
     const res = await fetchVoucherDetails(list, 1, async () => {});
     expect(res.vouchers).toHaveLength(2);
     expect(res.failed).toEqual([{ voucher: "E2", error: expect.stringMatching(/Rate limit exceeded/) }]);
+  });
+
+  it("names every different error, and suggests trying again only for a temporary one", () => {
+    const limited = incompleteMessage([
+      { voucher: "E1", error: "Rate limit exceeded." }, { voucher: "E2", error: "Rate limit exceeded." }]);
+    expect(limited).toBe("Could not read 2 voucher(s) (E1, E2): Rate limit exceeded. " +
+      "The answer would leave them out, so none is given. Try again in a moment.");
+    const missing = incompleteMessage([
+      { voucher: "E1", error: "Resource not found." }, { voucher: "E2", error: "The response has no voucher." }]);
+    expect(missing).toMatch(/Resource not found\. \/ The response has no voucher\. .*Check that the vouchers still exist/);
+    expect(missing).not.toMatch(/Try again/);
   });
 
   it("doesn't wait when every voucher was read", async () => {

@@ -1,8 +1,9 @@
-import { describe, it, expect, vi, afterEach } from "vitest";
-import { waitForRateLimit } from "./api.js";
+import { describe, it, expect, vi, afterEach, beforeEach } from "vitest";
+import { resetRateLimiter, waitForRateLimit } from "./api.js";
 import { RATE_LIMIT_REQUESTS, RATE_LIMIT_WINDOW_MS } from "../constants.js";
 
 describe("waitForRateLimit", () => {
+  beforeEach(() => { resetRateLimiter(); });
   afterEach(() => { vi.useRealTimers(); });
 
   it("never lets more than the limit through in any window, even with many callers waiting at once", async () => {

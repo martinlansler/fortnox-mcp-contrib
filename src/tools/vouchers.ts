@@ -92,9 +92,6 @@ export function fromOre(ore: number): number {
   return ore === 0 ? 0 : ore / 100;
 }
 
-/**
- * Register all voucher-related tools
- */
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
 /** Pause before reading a voucher a second time, long enough for Fortnox's rate-limit window to move. */
@@ -116,7 +113,7 @@ export async function fetchVoucherDetails(
     const detail = await fortnoxRequest<VoucherResponse>(
       `/3/vouchers/${encodeURIComponent(v.VoucherSeries)}/${v.VoucherNumber}`, "GET", undefined,
       { financialyear: financialYear });
-    if (!detail?.Voucher) throw new Error("the response has no voucher");
+    if (!detail?.Voucher) throw new Error("The response has no voucher.");
     return detail.Voucher;
   };
   const vouchers: FortnoxVoucher[] = [];
@@ -130,7 +127,7 @@ export async function fetchVoucherDetails(
       else retry.push(batch[j]);
     });
     // A short pause between batches, as before; the rate limiter in fortnoxRequest does the rest.
-    if (i + batchSize < list.length) await sleep(FETCH_ALL_DELAY_MS);
+    if (i + batchSize < list.length) await wait(FETCH_ALL_DELAY_MS);
   }
   const failed: VoucherDetailFailure[] = [];
   if (retry.length > 0) {
@@ -146,13 +143,22 @@ export async function fetchVoucherDetails(
   return { vouchers, failed };
 }
 
-/** The refusal when some vouchers couldn't be read: an answer without them would look complete but be wrong. */
+/**
+ * The refusal when some vouchers couldn't be read: an answer without them would look complete but
+ * be wrong. Each different error is shown; retrying is only suggested when one looks temporary.
+ */
 export function incompleteMessage(failed: VoucherDetailFailure[]): string {
   const names = failed.slice(0, 10).map((f) => f.voucher).join(", ") + (failed.length > 10 ? ", ..." : "");
-  return `Could not read ${failed.length} voucher(s) (${names}): ${failed[0].error} ` +
-    `The answer would leave them out, so none is given. Try again in a moment.`;
+  const errors = [...new Set(failed.map((f) => f.error))];
+  const temporary = errors.some((e) => /rate limit|server error|timed? ?out|ECONN|ETIMEDOUT|network/i.test(e));
+  return `Could not read ${failed.length} voucher(s) (${names}): ${errors.join(" / ")} ` +
+    `The answer would leave them out, so none is given.` +
+    (temporary ? " Try again in a moment." : " Check that the vouchers still exist and can be read.");
 }
 
+/**
+ * Register all voucher-related tools
+ */
 export function registerVoucherTools(server: McpServer): void {
   // List vouchers
   server.registerTool(
@@ -646,43 +652,40 @@ Examples:
 
         const fetched = await fetchVoucherDetails(voucherList, params.financial_year);
         if (fetched.failed.length > 0) return buildErrorResponse(new Error(incompleteMessage(fetched.failed)));
-        {
-          const details = fetched.vouchers;
 
-          // Process results
-          for (const voucher of details) {
-            if (!voucher || !voucher.VoucherRows) continue;
+        // Process results
+        for (const voucher of fetched.vouchers) {
+          if (!voucher.VoucherRows) continue;
 
-            for (const row of voucher.VoucherRows) {
-              if (accountMatches(row.Account)) {
-                matchingTransactions.push({
-                  voucher_series: voucher.VoucherSeries,
-                  voucher_number: voucher.VoucherNumber,
-                  transaction_date: voucher.TransactionDate,
-                  voucher_description: voucher.Description,
-                  account: row.Account,
-                  description: row.Description || null,
-                  debit: row.Debit || 0,
-                  credit: row.Credit || 0
-                });
+          for (const row of voucher.VoucherRows) {
+            if (accountMatches(row.Account)) {
+              matchingTransactions.push({
+                voucher_series: voucher.VoucherSeries,
+                voucher_number: voucher.VoucherNumber,
+                transaction_date: voucher.TransactionDate,
+                voucher_description: voucher.Description,
+                account: row.Account,
+                description: row.Description || null,
+                debit: row.Debit || 0,
+                credit: row.Credit || 0
+              });
 
-                // Update summary
-                if (params.include_summary) {
-                  const existing = accountSummary.get(row.Account) || { debit: 0, credit: 0, count: 0 };
-                  existing.debit += toOre(row.Debit);
-                  existing.credit += toOre(row.Credit);
-                  existing.count += 1;
-                  accountSummary.set(row.Account, existing);
-                }
+              // Update summary
+              if (params.include_summary) {
+                const existing = accountSummary.get(row.Account) || { debit: 0, credit: 0, count: 0 };
+                existing.debit += toOre(row.Debit);
+                existing.credit += toOre(row.Credit);
+                existing.count += 1;
+                accountSummary.set(row.Account, existing);
               }
             }
           }
-
         }
 
         // Sort transactions by date descending
         matchingTransactions.sort((a, b) =>
           b.transaction_date.localeCompare(a.transaction_date) ||
+          a.voucher_series.localeCompare(b.voucher_series) ||
           b.voucher_number - a.voucher_number
         );
 
@@ -907,32 +910,25 @@ Examples:
           // Fetch details for all vouchers (to check row descriptions too)
           const fetched = await fetchVoucherDetails(voucherList, params.financial_year);
           if (fetched.failed.length > 0) return buildErrorResponse(new Error(incompleteMessage(fetched.failed)));
-          {
-            const details = fetched.vouchers;
+          for (const voucher of fetched.vouchers) {
+            const descriptionMatch = textMatches(voucher.Description);
+            const rowMatch = voucher.VoucherRows?.some(row => textMatches(row.Description));
 
-            for (const voucher of details) {
-              if (!voucher) continue;
-
-              const descriptionMatch = textMatches(voucher.Description);
-              const rowMatch = voucher.VoucherRows?.some(row => textMatches(row.Description));
-
-              if (descriptionMatch || rowMatch) {
-                matchingVouchers.push({
-                  voucher_series: voucher.VoucherSeries,
-                  voucher_number: voucher.VoucherNumber,
-                  transaction_date: voucher.TransactionDate,
-                  description: voucher.Description,
-                  matched_in: descriptionMatch ? "description" : "row",
-                  rows: voucher.VoucherRows?.map(row => ({
-                    account: row.Account,
-                    description: row.Description || null,
-                    debit: row.Debit || 0,
-                    credit: row.Credit || 0
-                  }))
-                });
-              }
+            if (descriptionMatch || rowMatch) {
+              matchingVouchers.push({
+                voucher_series: voucher.VoucherSeries,
+                voucher_number: voucher.VoucherNumber,
+                transaction_date: voucher.TransactionDate,
+                description: voucher.Description,
+                matched_in: descriptionMatch ? "description" : "row",
+                rows: voucher.VoucherRows?.map(row => ({
+                  account: row.Account,
+                  description: row.Description || null,
+                  debit: row.Debit || 0,
+                  credit: row.Credit || 0
+                }))
+              });
             }
-
           }
         } else {
           // Just use the list descriptions
@@ -950,6 +946,7 @@ Examples:
         // Sort by date descending
         matchingVouchers.sort((a, b) =>
           b.transaction_date.localeCompare(a.transaction_date) ||
+          a.voucher_series.localeCompare(b.voucher_series) ||
           b.voucher_number - a.voucher_number
         );
 

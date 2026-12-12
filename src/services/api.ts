@@ -29,6 +29,12 @@ export function waitForRateLimit(): Promise<void> {
   return turn;
 }
 
+/** Empty the rate limiter's window and queue. For tests. */
+export function resetRateLimiter(): void {
+  requestTimestamps = [];
+  rateLimitQueue = Promise.resolve();
+}
+
 async function takeRateLimitSlot(): Promise<void> {
   for (;;) {
     const now = Date.now();
