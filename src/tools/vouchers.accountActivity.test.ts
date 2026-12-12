@@ -9,7 +9,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { fortnoxRequest, fetchAllPages } from "../services/api.js";
-import { registerVoucherTools } from "./vouchers.js";
+import { registerVoucherTools, fetchVoucherDetails, VOUCHER_RETRY_DELAY_MS } from "./vouchers.js";
 
 const request = vi.mocked(fortnoxRequest);
 const fetchAll = vi.mocked(fetchAllPages);
@@ -158,5 +158,96 @@ describe("fortnox_account_activity", () => {
     expect(res.isError).toBe(true);
     expect(fetchAll).not.toHaveBeenCalled();
     await client.close();
+  });
+});
+
+describe("reading vouchers in full", () => {
+  const voucher = (series: string, n: number) => ({
+    Voucher: {
+      VoucherSeries: series, VoucherNumber: n, TransactionDate: "2026-01-15", Description: "Acme AB",
+      VoucherRows: [{ Account: 2440, Debit: 100, Credit: 0 }, { Account: 1930, Debit: 0, Credit: 100 }]
+    }
+  });
+  const list = [{ VoucherSeries: "D", VoucherNumber: 1 }, { VoucherSeries: "E", VoucherNumber: 1 }, { VoucherSeries: "E", VoucherNumber: 2 }];
+  const rateLimited = () => new Error("Rate limit exceeded. Fortnox allows 25 requests per 5 seconds.");
+  // Fails each listed voucher `failures` times, then answers.
+  const fortnox = (failures: Record<string, number>) => {
+    const left = { ...failures };
+    request.mockImplementation(async (endpoint: string) => {
+      const m = endpoint.match(/^\/3\/vouchers\/(\w+)\/(\d+)$/);
+      if (!m) throw new Error(`unexpected ${endpoint}`);
+      const key = `${m[1]}${m[2]}`;
+      if ((left[key] ?? 0) > 0) { left[key]--; throw rateLimited(); }
+      return voucher(m[1], Number(m[2])) as never;
+    });
+  };
+
+  beforeEach(() => {
+    request.mockReset();
+    fetchAll.mockReset();
+    vi.useRealTimers();
+  });
+
+  it("reads a voucher again after a pause when the first read fails", async () => {
+    fortnox({ E1: 1 });
+    const waits: number[] = [];
+    const res = await fetchVoucherDetails(list, 1, async (ms) => { waits.push(ms); });
+    expect(res.failed).toEqual([]);
+    expect(res.vouchers.map((v) => `${v.VoucherSeries}${v.VoucherNumber}`).sort()).toEqual(["D1", "E1", "E2"]);
+    expect(waits).toEqual([VOUCHER_RETRY_DELAY_MS]);
+  });
+
+  it("reports a voucher that fails twice instead of leaving it out", async () => {
+    fortnox({ E2: 2 });
+    const res = await fetchVoucherDetails(list, 1, async () => {});
+    expect(res.vouchers).toHaveLength(2);
+    expect(res.failed).toEqual([{ voucher: "E2", error: expect.stringMatching(/Rate limit exceeded/) }]);
+  });
+
+  it("doesn't wait when every voucher was read", async () => {
+    fortnox({});
+    const waits: number[] = [];
+    await fetchVoucherDetails(list, 1, async (ms) => { waits.push(ms); });
+    expect(waits).toEqual([]);
+  });
+
+  // Through the tools, with the real pause run on fake timers.
+  async function callWithFakeTimers(name: string, args: Record<string, unknown>) {
+    vi.useFakeTimers({ toFake: ["setTimeout"] });
+    try {
+      const client = await connectedClient();
+      const pending = client.callTool({ name, arguments: args });
+      await vi.advanceTimersByTimeAsync(VOUCHER_RETRY_DELAY_MS * 3);
+      const res = await pending;
+      await client.close();
+      return res;
+    } finally {
+      vi.useRealTimers();
+    }
+  }
+
+  it("fortnox_account_activity refuses to answer when a voucher can't be read", async () => {
+    fetchAll.mockResolvedValue({ items: list, total: 3, pagesFetched: 1, truncated: false } as never);
+    fortnox({ E2: 2 });
+    const res = await callWithFakeTimers("fortnox_account_activity", { account_number: 2440, financial_year: 1, response_format: "json" });
+    expect(res.isError).toBe(true);
+    expect(text(res)).toMatch(/Could not read 1 voucher\(s\) \(E2\): Rate limit exceeded.*none is given/s);
+  });
+
+  it("fortnox_account_activity counts a voucher that needed a second read", async () => {
+    fetchAll.mockResolvedValue({ items: list, total: 3, pagesFetched: 1, truncated: false } as never);
+    fortnox({ E1: 1 });
+    const res = await callWithFakeTimers("fortnox_account_activity", { account_number: 2440, financial_year: 1, response_format: "json" });
+    expect(res.isError).toBeFalsy();
+    const out = JSON.parse(text(res));
+    expect(out.summary).toEqual([expect.objectContaining({ account: 2440, total_debit: 300, transaction_count: 3 })]);
+  });
+
+  it("fortnox_search_vouchers with include_rows refuses to answer when a voucher can't be read", async () => {
+    fetchAll.mockResolvedValue({ items: list, total: 3, pagesFetched: 1, truncated: false } as never);
+    fortnox({ D1: 2 });
+    const res = await callWithFakeTimers("fortnox_search_vouchers", { search_text: "Acme", financial_year: 1, include_rows: true });
+    expect(res.isError).toBe(true);
+    expect(text(res)).toMatch(/Could not read 1 voucher\(s\) \(D1\)/);
   });
 });

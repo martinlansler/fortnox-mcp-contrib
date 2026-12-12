@@ -95,6 +95,64 @@ export function fromOre(ore: number): number {
 /**
  * Register all voucher-related tools
  */
+const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+/** Pause before reading a voucher a second time, long enough for Fortnox's rate-limit window to move. */
+export const VOUCHER_RETRY_DELAY_MS = 5000;
+
+export interface VoucherDetailFailure { voucher: string; error: string }
+
+/**
+ * Read each listed voucher in full, ten at a time. A voucher that can't be read (for example a
+ * rate-limit 429) is read once more after a pause; one that still fails is reported in `failed`,
+ * never silently left out, since a missing voucher makes totals and searches wrong.
+ */
+export async function fetchVoucherDetails(
+  list: Array<{ VoucherSeries: string; VoucherNumber: number }>,
+  financialYear: number | undefined,
+  wait: (ms: number) => Promise<void> = sleep
+): Promise<{ vouchers: FortnoxVoucher[]; failed: VoucherDetailFailure[] }> {
+  const read = async (v: { VoucherSeries: string; VoucherNumber: number }) => {
+    const detail = await fortnoxRequest<VoucherResponse>(
+      `/3/vouchers/${encodeURIComponent(v.VoucherSeries)}/${v.VoucherNumber}`, "GET", undefined,
+      { financialyear: financialYear });
+    if (!detail?.Voucher) throw new Error("the response has no voucher");
+    return detail.Voucher;
+  };
+  const vouchers: FortnoxVoucher[] = [];
+  const retry: Array<{ VoucherSeries: string; VoucherNumber: number }> = [];
+  const batchSize = 10;
+  for (let i = 0; i < list.length; i += batchSize) {
+    const batch = list.slice(i, i + batchSize);
+    const results = await Promise.allSettled(batch.map(read));
+    results.forEach((r, j) => {
+      if (r.status === "fulfilled") vouchers.push(r.value);
+      else retry.push(batch[j]);
+    });
+    // A short pause between batches, as before; the rate limiter in fortnoxRequest does the rest.
+    if (i + batchSize < list.length) await sleep(FETCH_ALL_DELAY_MS);
+  }
+  const failed: VoucherDetailFailure[] = [];
+  if (retry.length > 0) {
+    await wait(VOUCHER_RETRY_DELAY_MS);
+    for (const v of retry) {
+      try {
+        vouchers.push(await read(v));
+      } catch (e) {
+        failed.push({ voucher: `${v.VoucherSeries}${v.VoucherNumber}`, error: e instanceof Error ? e.message : String(e) });
+      }
+    }
+  }
+  return { vouchers, failed };
+}
+
+/** The refusal when some vouchers couldn't be read: an answer without them would look complete but be wrong. */
+export function incompleteMessage(failed: VoucherDetailFailure[]): string {
+  const names = failed.slice(0, 10).map((f) => f.voucher).join(", ") + (failed.length > 10 ? ", ..." : "");
+  return `Could not read ${failed.length} voucher(s) (${names}): ${failed[0].error} ` +
+    `The answer would leave them out, so none is given. Try again in a moment.`;
+}
+
 export function registerVoucherTools(server: McpServer): void {
   // List vouchers
   server.registerTool(
@@ -586,26 +644,10 @@ Examples:
         // Debit and credit per account, in whole öre.
         const accountSummary = new Map<number, { debit: number; credit: number; count: number }>();
 
-        // Process vouchers in batches of 10
-        const batchSize = 10;
-        for (let i = 0; i < voucherList.length; i += batchSize) {
-          const batch = voucherList.slice(i, i + batchSize);
-
-          // Fetch details for batch in parallel
-          const detailPromises = batch.map(async (v) => {
-            const detailEndpoint = `/3/vouchers/${encodeURIComponent(v.VoucherSeries)}/${v.VoucherNumber}`;
-            const detailParams: Record<string, string | number | boolean | undefined> = {
-              financialyear: params.financial_year
-            };
-            try {
-              const detail = await fortnoxRequest<VoucherResponse>(detailEndpoint, "GET", undefined, detailParams);
-              return detail.Voucher;
-            } catch {
-              return null;
-            }
-          });
-
-          const details = await Promise.all(detailPromises);
+        const fetched = await fetchVoucherDetails(voucherList, params.financial_year);
+        if (fetched.failed.length > 0) return buildErrorResponse(new Error(incompleteMessage(fetched.failed)));
+        {
+          const details = fetched.vouchers;
 
           // Process results
           for (const voucher of details) {
@@ -636,10 +678,6 @@ Examples:
             }
           }
 
-          // Rate limit delay between batches (except last batch)
-          if (i + batchSize < voucherList.length) {
-            await new Promise(resolve => setTimeout(resolve, FETCH_ALL_DELAY_MS));
-          }
         }
 
         // Sort transactions by date descending
@@ -867,24 +905,10 @@ Examples:
 
         if (params.include_rows) {
           // Fetch details for all vouchers (to check row descriptions too)
-          const batchSize = 10;
-          for (let i = 0; i < voucherList.length; i += batchSize) {
-            const batch = voucherList.slice(i, i + batchSize);
-
-            const detailPromises = batch.map(async (v) => {
-              const detailEndpoint = `/3/vouchers/${encodeURIComponent(v.VoucherSeries)}/${v.VoucherNumber}`;
-              const detailParams: Record<string, string | number | boolean | undefined> = {
-                financialyear: params.financial_year
-              };
-              try {
-                const detail = await fortnoxRequest<VoucherResponse>(detailEndpoint, "GET", undefined, detailParams);
-                return detail.Voucher;
-              } catch {
-                return null;
-              }
-            });
-
-            const details = await Promise.all(detailPromises);
+          const fetched = await fetchVoucherDetails(voucherList, params.financial_year);
+          if (fetched.failed.length > 0) return buildErrorResponse(new Error(incompleteMessage(fetched.failed)));
+          {
+            const details = fetched.vouchers;
 
             for (const voucher of details) {
               if (!voucher) continue;
@@ -909,10 +933,6 @@ Examples:
               }
             }
 
-            // Rate limit delay between batches
-            if (i + batchSize < voucherList.length) {
-              await new Promise(resolve => setTimeout(resolve, FETCH_ALL_DELAY_MS));
-            }
           }
         } else {
           // Just use the list descriptions

@@ -14,31 +14,34 @@ import {
 // Rate limiting state
 let requestTimestamps: number[] = [];
 
+/** Callers take their turn here one at a time; see waitForRateLimit. */
+let rateLimitQueue: Promise<void> = Promise.resolve();
+
 /**
- * Simple rate limiter for Fortnox API (25 requests per 5 seconds)
+ * Rate limiter for the Fortnox API (25 requests per 5 seconds). Callers are served one at a time,
+ * and each checks the window again after waiting. Otherwise concurrent callers that waited for
+ * the same free slot would wake together and all send, going past the limit (Fortnox then
+ * answers 429).
  */
-async function waitForRateLimit(): Promise<void> {
-  const now = Date.now();
+export function waitForRateLimit(): Promise<void> {
+  const turn = rateLimitQueue.then(takeRateLimitSlot);
+  rateLimitQueue = turn.catch(() => undefined);
+  return turn;
+}
 
-  // Remove timestamps outside the window
-  requestTimestamps = requestTimestamps.filter(
-    (ts) => now - ts < RATE_LIMIT_WINDOW_MS
-  );
-
-  // If at limit, wait for oldest request to expire
-  if (requestTimestamps.length >= RATE_LIMIT_REQUESTS) {
-    const oldestTimestamp = requestTimestamps[0];
-    const waitTime = RATE_LIMIT_WINDOW_MS - (now - oldestTimestamp) + 50; // +50ms buffer
-    if (waitTime > 0) {
-      await new Promise((resolve) => setTimeout(resolve, waitTime));
+async function takeRateLimitSlot(): Promise<void> {
+  for (;;) {
+    const now = Date.now();
+    // Remove timestamps outside the window
+    requestTimestamps = requestTimestamps.filter((ts) => now - ts < RATE_LIMIT_WINDOW_MS);
+    if (requestTimestamps.length < RATE_LIMIT_REQUESTS) {
+      requestTimestamps.push(now);
+      return;
     }
-    // Clean up again after waiting
-    requestTimestamps = requestTimestamps.filter(
-      (ts) => Date.now() - ts < RATE_LIMIT_WINDOW_MS
-    );
+    // At the limit: wait for the oldest request to leave the window, then check again.
+    const waitTime = RATE_LIMIT_WINDOW_MS - (now - requestTimestamps[0]) + 50; // +50ms buffer
+    await new Promise((resolve) => setTimeout(resolve, Math.max(waitTime, 1)));
   }
-
-  requestTimestamps.push(Date.now());
 }
 
 /**
