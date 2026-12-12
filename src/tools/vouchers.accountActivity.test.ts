@@ -215,6 +215,20 @@ describe("reading vouchers in full", () => {
     expect(missing).not.toMatch(/Try again/);
   });
 
+  it("shows an error repeated on many vouchers once, without its endpoint, and at most three", () => {
+    const many = Array.from({ length: 150 }, (_, i) => ({
+      voucher: `E${i + 1}`,
+      error: `[/3/vouchers/E/${i + 1}] Rate limit exceeded. Fortnox allows 25 requests per 5 seconds.`
+    }));
+    const msg = incompleteMessage(many);
+    expect(msg.match(/Rate limit exceeded/g)).toHaveLength(1);
+    expect(msg).not.toContain("[/3/vouchers");
+    expect(msg).toMatch(/^Could not read 150 voucher\(s\) \(E1, .*E10, \.\.\.\): Rate limit exceeded\./);
+    expect(msg).toMatch(/Try again in a moment\.$/);
+    const varied = incompleteMessage(["A", "B", "C", "D", "E"].map((e, i) => ({ voucher: `D${i}`, error: `Error ${e}.` })));
+    expect(varied).toContain("Error A. / Error B. / Error C. (and 2 other errors)");
+  });
+
   it("doesn't wait when every voucher was read", async () => {
     fortnox({});
     const waits: number[] = [];

@@ -149,9 +149,12 @@ export async function fetchVoucherDetails(
  */
 export function incompleteMessage(failed: VoucherDetailFailure[]): string {
   const names = failed.slice(0, 10).map((f) => f.voucher).join(", ") + (failed.length > 10 ? ", ..." : "");
-  const errors = [...new Set(failed.map((f) => f.error))];
+  // Each Fortnox error starts with its endpoint ("[/3/vouchers/E/2] ..."); without it the same error
+  // on many vouchers reads the same, so it is shown once. At most three different errors are shown.
+  const errors = [...new Set(failed.map((f) => f.error.replace(/^\[[^\]]*\]\s*/, "")))];
   const temporary = errors.some((e) => /rate limit|server error|timed? ?out|ECONN|ETIMEDOUT|network/i.test(e));
-  return `Could not read ${failed.length} voucher(s) (${names}): ${errors.join(" / ")} ` +
+  const shown = errors.slice(0, 3).join(" / ") + (errors.length > 3 ? ` (and ${errors.length - 3} other errors)` : "");
+  return `Could not read ${failed.length} voucher(s) (${names}): ${shown} ` +
     `The answer would leave them out, so none is given.` +
     (temporary ? " Try again in a moment." : " Check that the vouchers still exist and can be read.");
 }
