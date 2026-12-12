@@ -38,12 +38,16 @@ export function truncateText(text: string, maxLength: number): string {
 }
 
 /**
- * Build a tool response with text and structured content
+ * Build a tool response. The text is what the caller asked for (markdown or JSON).
+ * structuredContent is only added when the text is exactly JSON.stringify(structuredOutput, null, 2)
+ * (compared before any truncation): some MCP clients show structuredContent instead of the text
+ * when both are present, so a markdown answer would arrive as JSON. No tool declares an
+ * outputSchema, so the MCP spec doesn't require structuredContent.
  */
 export function buildToolResponse<T>(
   textContent: string,
   structuredOutput: T
-): { content: Array<{ type: "text"; text: string }>; structuredContent: T } {
+): { content: Array<{ type: "text"; text: string }>; structuredContent?: T } {
   // Truncate if exceeds character limit
   let finalText = textContent;
   if (textContent.length > CHARACTER_LIMIT) {
@@ -51,9 +55,10 @@ export function buildToolResponse<T>(
       "\n\n---\n*Response truncated. Use filters or pagination to see more results.*";
   }
 
+  const isJson = textContent === JSON.stringify(structuredOutput, null, 2);
   return {
     content: [{ type: "text", text: finalText }],
-    structuredContent: structuredOutput
+    ...(isJson ? { structuredContent: structuredOutput } : {})
   };
 }
 
