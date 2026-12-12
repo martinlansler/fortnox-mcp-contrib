@@ -145,15 +145,20 @@ export async function fetchVoucherDetails(
 
 /**
  * The refusal when some vouchers couldn't be read: an answer without them would look complete but
- * be wrong. Each different error is shown; retrying is only suggested when one looks temporary.
+ * be wrong. Up to three different errors are shown, temporary ones first; retrying is only
+ * suggested when one looks temporary.
  */
 export function incompleteMessage(failed: VoucherDetailFailure[]): string {
   const names = failed.slice(0, 10).map((f) => f.voucher).join(", ") + (failed.length > 10 ? ", ..." : "");
   // Each Fortnox error starts with its endpoint ("[/3/vouchers/E/2] ..."); without it the same error
-  // on many vouchers reads the same, so it is shown once. At most three different errors are shown.
-  const errors = [...new Set(failed.map((f) => f.error.replace(/^\[[^\]]*\]\s*/, "")))];
-  const temporary = errors.some((e) => /rate limit|server error|timed? ?out|ECONN|ETIMEDOUT|network/i.test(e));
-  const shown = errors.slice(0, 3).join(" / ") + (errors.length > 3 ? ` (and ${errors.length - 3} other errors)` : "");
+  // on many vouchers reads the same, so it is shown once.
+  const isTemporary = (e: string) => /rate limit|server error|timed? ?out|ECONN|ETIMEDOUT|network/i.test(e);
+  const errors = [...new Set(failed.map((f) => f.error.replace(/^\[[^\]]*\]\s*/, "")))]
+    .sort((a, b) => Number(isTemporary(b)) - Number(isTemporary(a)));
+  const temporary = errors.some(isTemporary);
+  const others = errors.length - 3;
+  let shown = errors.slice(0, 3).join(" / ") + (others > 0 ? ` (and ${others} other error${others === 1 ? "" : "s"})` : "");
+  if (!/[.!?]$/.test(shown)) shown += ".";
   return `Could not read ${failed.length} voucher(s) (${names}): ${shown} ` +
     `The answer would leave them out, so none is given.` +
     (temporary ? " Try again in a moment." : " Check that the vouchers still exist and can be read.");
