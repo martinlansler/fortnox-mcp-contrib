@@ -428,8 +428,9 @@ export function paymentAmounts(inv: PaymentInvoiceApi, amount: number, amountSek
     sek = round2(amount * rate / unit);
   }
   // No Currency or CurrencyUnit: Fortnox refuses both on a payment as read-only ("Fältet Currency
-  // är endast läsbart", "Fältet CurrencyUnit är endast läsbart"); the payment takes them from the
-  // invoice. CurrencyRate is per the invoice's unit.
+  // är endast läsbart", "Fältet CurrencyUnit är endast läsbart"), presumably because the payment
+  // takes them from the invoice. CurrencyRate is sent per the invoice's unit, like the invoice's
+  // own rate; not yet checked against Fortnox for a currency quoted per 100 units.
   return {
     Amount: round2(sek),
     AmountCurrency: amount,
