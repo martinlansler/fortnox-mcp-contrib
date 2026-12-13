@@ -90,11 +90,13 @@ interface VoucherSeriesListResponse {
 
 /**
  * An amount in whole öre. Account totals are summed in öre, so they are exact and don't show
- * floating-point noise such as 2821.1399999999994.
+ * floating-point noise such as 1000.3000000000001.
  */
 export function toOre(amount: number | undefined): number {
   const a = amount || 0;
-  // Round half away from zero, the same for debit and credit amounts.
+  // Round half away from zero, the same for debit and credit amounts. The multiplication is in
+  // binary, so a value with more than two decimals such as 1.005 can round down; Fortnox amounts
+  // have two decimals, which this rounds exactly.
   return Math.sign(a) * Math.round(Math.abs(a) * 100);
 }
 
@@ -289,8 +291,9 @@ Examples:
             );
             const rows = (detail.Voucher.VoucherRows || []).filter((r) => !r.Removed);
             totals.set(totalsKey(v, year), {
-              debit: rows.reduce((sum, r) => sum + (r.Debit || 0), 0),
-              credit: rows.reduce((sum, r) => sum + (r.Credit || 0), 0)
+              // Summed in whole öre, so 1000.1 + 0.2 gives 1000.3 and not 1000.3000000000001.
+              debit: fromOre(rows.reduce((sum, r) => sum + toOre(r.Debit), 0)),
+              credit: fromOre(rows.reduce((sum, r) => sum + toOre(r.Credit), 0))
             });
           }
         }
@@ -387,8 +390,9 @@ Returns:
             project: row.Project || null
           })),
           // Totals exclude struck-out (removed) rows, matching what Fortnox shows as Summa.
-          total_debit: (voucher.VoucherRows || []).filter((r) => !r.Removed).reduce((sum, r) => sum + (r.Debit || 0), 0),
-          total_credit: (voucher.VoucherRows || []).filter((r) => !r.Removed).reduce((sum, r) => sum + (r.Credit || 0), 0)
+          // Summed in whole öre, so 1000.1 + 0.2 gives 1000.3 and not 1000.3000000000001.
+          total_debit: fromOre((voucher.VoucherRows || []).filter((r) => !r.Removed).reduce((sum, r) => sum + toOre(r.Debit), 0)),
+          total_credit: fromOre((voucher.VoucherRows || []).filter((r) => !r.Removed).reduce((sum, r) => sum + toOre(r.Credit), 0))
         };
 
         let textContent: string;

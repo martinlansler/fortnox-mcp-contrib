@@ -292,3 +292,48 @@ describe("reading vouchers in full", () => {
     expect(text(res)).toMatch(/Could not read 1 voucher\(s\) \(D1\)/);
   });
 });
+
+describe("voucher totals", () => {
+  beforeEach(() => { request.mockReset(); fetchAll.mockReset(); });
+
+  // 1000.1 + 0.2 is 1000.3000000000001 as floats.
+  const detail = {
+    Voucher: {
+      VoucherSeries: "A", VoucherNumber: 7, Year: 1, TransactionDate: "2026-02-10", Description: "Acme AB",
+      VoucherRows: [
+        { Account: 6540, Debit: 1000.1, Credit: 0 },
+        { Account: 3740, Debit: 0.2, Credit: 0 },
+        { Account: 2440, Debit: 0, Credit: 1000.3 },
+        { Account: 6540, Debit: 500, Credit: 0, Removed: true }
+      ]
+    }
+  };
+
+  it("fortnox_get_voucher sums the rows in whole öre, leaving out removed rows", async () => {
+    request.mockResolvedValue(detail as never);
+    const client = await connectedClient();
+    const res = await client.callTool({ name: "fortnox_get_voucher", arguments: { voucher_series: "A", voucher_number: 7, response_format: "json" } });
+    const out = JSON.parse(text(res));
+    expect(out.total_debit).toBe(1000.3);
+    expect(out.total_credit).toBe(1000.3);
+    await client.close();
+  });
+
+  it("fortnox_list_vouchers with include_totals does the same", async () => {
+    request.mockImplementation(async (endpoint: string) => {
+      if (endpoint === "/3/vouchers/A/7") return detail as never;
+      if (endpoint.startsWith("/3/vouchers")) {
+        return { Vouchers: [{ VoucherSeries: "A", VoucherNumber: 7, Year: 1, TransactionDate: "2026-02-10", Description: "Acme AB" }],
+          MetaInformation: { "@TotalResources": 1 } } as never;
+      }
+      throw new Error(`unexpected ${endpoint}`);
+    });
+    fetchAll.mockResolvedValue({ items: [{ VoucherSeries: "A", VoucherNumber: 7, Year: 1, TransactionDate: "2026-02-10", Description: "Acme AB" }],
+      total: 1, pagesFetched: 1, truncated: false } as never);
+    const client = await connectedClient();
+    const res = await client.callTool({ name: "fortnox_list_vouchers", arguments: { financial_year: 1, include_totals: true, response_format: "json" } });
+    const out = JSON.parse(text(res));
+    expect(out.vouchers).toEqual([expect.objectContaining({ voucher_series: "A", voucher_number: 7, total_debit: 1000.3, total_credit: 1000.3 })]);
+    await client.close();
+  });
+});
