@@ -745,8 +745,11 @@ negative payment, and refuses a refund larger than the remaining credit unless a
 The remaining balance (or credit) counts the invoice's unbooked payments too, since Fortnox's own
 balance only counts booked ones (seen in a Fortnox test company under the accrual method; not yet
 checked under the cash method).
-Offsetting a credit note against another invoice (kvittning) is not supported. A SEK refund has
-been checked against a Fortnox test company; a foreign-currency refund has not.`,
+Offsetting a credit note against another invoice (kvittning) is not supported.
+Checked against a Fortnox test company: refunds in SEK, and in USD both with amount_sek (Fortnox
+books the difference from the invoice's rate as an exchange gain or loss) and without (no
+difference). Not yet checked: ordinary payments in a foreign currency, and currencies quoted per
+100 units.`,
     inputSchema: CreatePaymentSchema,
     annotations: WRITE
   }, async (p) => {
@@ -770,8 +773,8 @@ been checked against a Fortnox test company; a foreign-currency refund has not.`
         refusal = checkPayment(inv, p.amount, false, refuseUnbooked, unbooked);
       }
       if (refusal) return buildErrorResponse(new Error(`${refusal} Nothing was registered.`));
-      // A refund on a credit note goes to Fortnox as a negative payment (checked in SEK against a
-      // test company); the caller always gives positive amounts.
+      // A refund on a credit note goes to Fortnox as a negative payment (checked in SEK and USD
+      // against a test company); the caller always gives positive amounts.
       const refund = isCreditNote(inv);
       const sign = refund ? -1 : 1;
       const body: Record<string, unknown> = {
