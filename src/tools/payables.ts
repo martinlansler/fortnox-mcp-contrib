@@ -116,7 +116,19 @@ const OUTPUT_VAT_ACCOUNT: Record<"EUINTERNAL" | "REVERSE", Record<25 | 12 | 6, n
 
 type Row = z.infer<typeof SupplierInvoiceRowSchema>;
 
-const round2 = (n: number) => Math.round(n * 100) / 100;
+/**
+ * Round to whole öre, half away from zero. Math.round rounds a half up (towards +infinity), so a
+ * refund of -1012.345 became -1012.34 while the same payment became 1012.35. Rounding the decimal
+ * text form also keeps a value like 1.005 (stored as 1.00499...) from rounding down.
+ */
+export const round2 = (n: number): number => {
+  if (!Number.isFinite(n)) return n;
+  const a = Math.abs(n);
+  let r = Number(`${Math.round(Number(`${a}e2`))}e-2`);
+  // The text form is in exponent notation below 1e-6 (rounds to 0) and from 1e21 (already whole).
+  if (!Number.isFinite(r)) r = a < 1 ? 0 : a;
+  return n < 0 && r !== 0 ? -r : r;
+};
 
 /**
  * Fortnox generates the 2440 row (code TOT) and the VAT rows itself, and only keeps a row text on

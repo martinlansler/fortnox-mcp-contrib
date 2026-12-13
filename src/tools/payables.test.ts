@@ -1,6 +1,6 @@
 import { describe, it, expect } from "vitest";
 import {
-  buildSupplierInvoiceBody, summarizeInvoice, matchDuplicates, checkPayment, isCreditNote, prepareRows, paymentAmounts, checkRowsCurrency, accountingMethodFor
+  buildSupplierInvoiceBody, summarizeInvoice, matchDuplicates, checkPayment, isCreditNote, prepareRows, paymentAmounts, checkRowsCurrency, accountingMethodFor, round2
 } from "./payables.js";
 
 describe("buildSupplierInvoiceBody", () => {
@@ -304,5 +304,37 @@ describe("accountingMethodFor", () => {
   it("ignores a time part on the dates", () => {
     expect(accountingMethodFor([{ FromDate: "2026-01-01T00:00:00", ToDate: "2026-12-31T00:00:00", AccountingMethod: "ACCRUAL" }],
       "2026-12-31T15:30:00")).toBe("ACCRUAL");
+  });
+});
+
+describe("round2", () => {
+  it("rounds a half away from zero, the same for a refund as for a payment", () => {
+    expect(round2(1012.345)).toBe(1012.35);
+    expect(round2(-1012.345)).toBe(-1012.35);
+    expect(round2(100 * 10.12345)).toBe(1012.35);
+    expect(round2(-100 * 10.12345)).toBe(-1012.35);
+  });
+
+  it("isn't fooled by binary fractions, and never returns -0", () => {
+    expect(round2(1.005)).toBe(1.01);
+    expect(round2(-2.675)).toBe(-2.68);
+    expect(round2(0.1 + 0.2)).toBe(0.3);
+    expect(Object.is(round2(-0.001), 0)).toBe(true);
+    expect(round2(1e-9)).toBe(0);
+    expect(round2(1234567.891)).toBe(1234567.89);
+    expect(Object.is(round2(-0.004), 0)).toBe(true);
+  });
+
+  it("falls back to plain rounding where the text form is in exponent notation", () => {
+    expect(round2(1e-7)).toBe(0);
+    expect(Object.is(round2(-1e-7), 0)).toBe(true);
+    expect(round2(1e21)).toBe(1e21);
+    expect(round2(Number.NaN)).toBeNaN();
+  });
+
+  it("gives a refund the same SEK amount as a payment at the invoice's own rate", () => {
+    const inv = { Currency: "USD", CurrencyRate: 10.12345, CurrencyUnit: 1 };
+    expect(paymentAmounts(inv, 100)).toMatchObject({ Amount: 1012.35 });
+    expect(paymentAmounts(inv, -100)).toMatchObject({ Amount: -1012.35, AmountCurrency: -100, CurrencyRate: 10.1235 });
   });
 });
