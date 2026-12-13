@@ -215,6 +215,36 @@ describe("reading vouchers in full", () => {
     expect(missing).not.toMatch(/Try again/);
   });
 
+  it("shows an error repeated on many vouchers once, without its endpoint, and at most three", () => {
+    const many = Array.from({ length: 150 }, (_, i) => ({
+      voucher: `E${i + 1}`,
+      error: `[/3/vouchers/E/${i + 1}] Rate limit exceeded. Fortnox allows 25 requests per 5 seconds.`
+    }));
+    const msg = incompleteMessage(many);
+    expect(msg.match(/Rate limit exceeded/g)).toHaveLength(1);
+    expect(msg).not.toContain("[/3/vouchers");
+    expect(msg).toMatch(/^Could not read 150 voucher\(s\) \(E1, .*E10, \.\.\.\): Rate limit exceeded\./);
+    expect(msg).toMatch(/Try again in a moment\.$/);
+    const varied = incompleteMessage(["A", "B", "C", "D", "E"].map((e, i) => ({ voucher: `D${i}`, error: `Error ${e}.` })));
+    expect(varied).toContain("Error A. / Error B. / Error C. (and 2 other errors). The answer");
+  });
+
+  it("ends the error list with a full stop, and says '1 other error'", () => {
+    const four = incompleteMessage(["A", "B", "C", "D"].map((e, i) => ({ voucher: `D${i}`, error: `[/3/vouchers/D/${i}] API error 409: Error ${e}` })));
+    expect(four).toContain("API error 409: Error A / API error 409: Error B / API error 409: Error C (and 1 other error). The answer");
+    const one = incompleteMessage([{ voucher: "D1", error: "[/3/vouchers/D/1] API error 409: conflict" }]);
+    expect(one).toBe("Could not read 1 voucher(s) (D1): API error 409: conflict. " +
+      "The answer would leave them out, so none is given. Check that the vouchers still exist and can be read.");
+  });
+
+  it("leaves an error without an endpoint as it is, and shows a temporary error first", () => {
+    const msg = incompleteMessage([
+      { voucher: "D1", error: "The response has no voucher." }, { voucher: "D2", error: "Error B." },
+      { voucher: "D3", error: "Error C." }, { voucher: "E1", error: "[/3/vouchers/E/1] Rate limit exceeded." }]);
+    expect(msg).toContain("(D1, D2, D3, E1): Rate limit exceeded. / The response has no voucher. / Error B. (and 1 other error).");
+    expect(msg).toMatch(/Try again in a moment\.$/);
+  });
+
   it("doesn't wait when every voucher was read", async () => {
     fortnox({});
     const waits: number[] = [];
