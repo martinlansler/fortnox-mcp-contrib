@@ -737,8 +737,8 @@ IRREVERSIBLE: a booked invoice can no longer be edited or cancelled via the API;
 so book the invoice first with fortnox_bookkeep_supplier_invoice; under the cash method the invoice
 is booked with its payment. The payment itself is created UNBOOKED; book it with fortnox_bookkeep_supplier_invoice_payment, or remove it with fortnox_delete_supplier_invoice_payment.
 The mode of payment decides the credit account (e.g. a bank account such as 1930).
-amount is in the invoice currency. For a foreign-currency invoice also give amount_sek (what the bank
-charged); without it the invoice's own rate is used.
+amount is in the invoice currency. For a foreign-currency invoice also give amount_sek (the amount in
+SEK on the bank statement); without it the invoice's own rate is used.
 Credit notes (a supplier invoice Fortnox marks as Credit): register the refund the supplier paid back
 the same way, with amount (and amount_sek) as positive numbers. The tool sends it to Fortnox as a
 negative payment, and refuses a refund larger than the remaining credit unless allow_overpayment.
@@ -746,10 +746,10 @@ The remaining balance (or credit) counts the invoice's unbooked payments too, si
 balance only counts booked ones (seen in a Fortnox test company under the accrual method; not yet
 checked under the cash method).
 Offsetting a credit note against another invoice (kvittning) is not supported.
-Checked against a Fortnox test company: refunds in SEK, and in USD both with amount_sek (Fortnox
-books the difference from the invoice's rate as an exchange gain or loss) and without (no
-difference). Not yet checked: ordinary payments in a foreign currency, and currencies quoted per
-100 units.`,
+Checked against a Fortnox test company: refunds in SEK, and refunds in USD with amount_sek (Fortnox
+books the difference from the invoice's rate as an exchange gain or loss) and without it (the
+invoice's rate is used, so there is no difference). Not yet checked: ordinary payments in a foreign
+currency, and currencies quoted per 100 units.`,
     inputSchema: CreatePaymentSchema,
     annotations: WRITE
   }, async (p) => {
